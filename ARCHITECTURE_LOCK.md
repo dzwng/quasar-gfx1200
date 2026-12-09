@@ -170,3 +170,17 @@ Chunk of C tokens (default 512): GDN layers recurrent over the chunk; QSA layers
 - Per decoded token the engine must read ≈ 3.4 GiB of dense BF16 + 0.95 GiB `lm_head` + 320 experts × 1.69 MiB ≈ 0.53 GiB ≈ **4.9 GiB**. At the 250–300 GB/s the inkling kernels reach on this card that is ≈ 17–20 ms → **≈ 50–58 tok/s plain decode is the physical ceiling**; ≥ 60 tok/s therefore depends on speculation (block-8 verify shares one weight pass across accepted tokens).
 - Targets (≥ 60, aim 80–140 tok/s with DFlash2) are goals to measure, not facts. Report what is measured.
 - "Uncensored" is a property of the checkpoint weights; the engine neither adds nor removes refusals. The final sanity check only confirms the engine reproduces the checkpoint's behaviour.
+
+## 7. Amendments after Phase 1 (measured; these override earlier text where they differ)
+- **GDN `linear_attn.norm.weight` is NOT zero-centred** (`Qwen4ExpTextRMSNormGated` uses the weight directly; checkpoint mean 0.951). All other RMSNorms are `(1 + weight)`.
+- **Expert record = 1,769,728 B** (256 B header + weights + FP8 scales + three `weight_scale_2`), not exactly 1.6875 MiB. Arena = 10,240 × 1,769,728 B = 16.877 GiB.
+- **Proven:** low nibble = even element; FP8 scales are E4M3FN; `norm_topk_prob = True` (wrong alternatives give perplexity 27–1500 vs 1.15–2.6; `logs/nibble/`).
+- Embedding is repeated into all 4 streams; PLE is added before layer 1's attention hyper-connection, its query is the grouped norm of the full 8192 residual, output = `gv + silu(conv(norm(gv)))`; GDN conv needs 3 past inputs.
+- Environment hazard: numpy 1.26.4 on Python 3.14 corrupts operands in some expressions — do comparison arithmetic in torch.
+
+### 7.1 Parity gate — exact definition (Lock 4)
+Phase 1 measured that the model has **discrete decisions with near-exact ties** (router 8th vs 9th expert probabilities differing by ~3e-8; indexer block scores likewise). Any two correct FP32 implementations — including the reference against itself with a different chunking — pick differently there, and the difference then persists in KV/GDN state. A free-running per-position gate therefore cannot distinguish a kernel bug from a tie. The gate is split so that it is *stricter* about kernels, not looser:
+1. **Replayed-decision parity (the Lock 4 gate):** the engine records every discrete decision (per layer/position: the 8 routed expert ids; per QSA layer/position: the selected block set). The reference replays exactly those decisions. Under replay, logits must satisfy cosine > 0.9999 and KLD < 0.001 at **every** position, short and > 2048-token contexts alike, and every layer residual cosine > 0.99999.
+2. **Decision audit:** in free-running mode every decision where engine and reference differ must be a documented near-tie (relative score gap < 1e-5 in the reference's own FP32 values). A disagreement on a non-tie is a bug.
+3. Free-running numbers (cos/KLD/top-1, greedy stream agreement) are still reported, as information.
+Bit-exactness claims (Locks 2 and 3) are unaffected: they compare the engine with itself and remain bitwise.
