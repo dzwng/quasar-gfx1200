@@ -1,0 +1,23 @@
+META {'format': 'pt'}
+ntensors 81 bytes 790317568
+     1        1.0MiB BF16  (256, 2048)                  candidate_selector.hidden_projection.weight
+     1      121.2MiB BF16  (248320, 256)                candidate_selector.predecessor_codebook
+     1      121.2MiB BF16  (248320, 256)                candidate_selector.successor_codebook
+     1       40.0MiB BF16  (2048, 10240)                fc.weight
+     1        0.0MiB BF16  (2048,)                      hidden_norm.weight
+     5        0.1MiB BF16  (2, 2, 2048)                 layers.N.attention_conv.base_kernel
+     5       10.0MiB BF16  (512, 2048)                  layers.N.attention_conv.kernel_projection.weight
+     5        0.0MiB BF16  (2048,)                      layers.N.input_layernorm.weight
+     5      120.0MiB BF16  (2048, 6144)                 layers.N.mlp.down_proj.weight
+     5      120.0MiB BF16  (6144, 2048)                 layers.N.mlp.gate_proj.weight
+     5      120.0MiB BF16  (6144, 2048)                 layers.N.mlp.up_proj.weight
+     5        0.1MiB BF16  (2, 2, 2048)                 layers.N.mlp_conv.base_kernel
+     5       10.0MiB BF16  (512, 2048)                  layers.N.mlp_conv.kernel_projection.weight
+     5        0.0MiB BF16  (2048,)                      layers.N.post_attention_layernorm.weight
+     5        0.0MiB BF16  (128,)                       layers.N.self_attn.k_norm.weight
+     5        5.0MiB BF16  (256, 2048)                  layers.N.self_attn.k_proj.weight
+     5       40.0MiB BF16  (2048, 2048)                 layers.N.self_attn.o_proj.weight
+     5        0.0MiB BF16  (128,)                       layers.N.self_attn.q_norm.weight
+     5       40.0MiB BF16  (2048, 2048)                 layers.N.self_attn.q_proj.weight
+     5        5.0MiB BF16  (256, 2048)                  layers.N.self_attn.v_proj.weight
+     1        0.0MiB BF16  (2048,)                      norm.weight

@@ -1,0 +1,9 @@
+build/
+logs/
+*.o
+__pycache__/
+*.pt
+*.bin
+kv_cold/
+prefix_bank/
+.claude/settings.local.json

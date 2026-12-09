@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "deny": [
+      "Bash(rm -rf /*)",
+      "Bash(rm -rf ~/*)",
+      "Bash(rm -rf ~/Documents/Models/*)",
+      "Bash(git push --force*)",
+      "Edit(~/Documents/Code/LLM/inkling-gfx1200/**)",
+      "Edit(~/Documents/Models/**)"
+    ]
+  }
+}
