@@ -1,12 +1,13 @@
-"""Zero-copy, lazy access to the 11 safetensors shards (READ-ONLY mmap).
+"""Lazy, bounded-memory access to the 11 safetensors shards (READ-ONLY).
 
-Every tensor is returned as a torch view into the page cache (no copy). Nothing is dequantised here.
+No mmap (ARCHITECTURE_LOCK §8.1): every access reads exactly the requested bytes with os.pread into a fresh
+buffer owned by the returned tensor, so memory is released as soon as the caller drops the tensor and the
+process RSS only ever holds what the reference is currently using. Large row-major tensors (embedding,
+lm_head, PLE shards) are read by row ranges with rows(). Nothing is dequantised here.
 """
 import json
-import mmap
 import os
 import struct
-import warnings
 
 import torch
 
@@ -20,6 +21,7 @@ _DT = {
     "U8": torch.uint8,
     "F8_E4M3": torch.float8_e4m3fn,
 }
+_SZ = {"BF16": 2, "F32": 4, "F16": 2, "I64": 8, "U8": 1, "F8_E4M3": 1}
 
 P = "model.language_model."
 
@@ -28,7 +30,7 @@ class Checkpoint:
     def __init__(self, model_dir: str = MODEL_DIR):
         self.dir = model_dir
         self.tensors = {}  # name -> (file, dtype, shape, abs_offset, nbytes)
-        self.maps = {}
+        self.fds = {}
         files = sorted(f for f in os.listdir(model_dir) if f.endswith(".safetensors") and f.startswith("model-"))
         for f in files:
             path = os.path.join(model_dir, f)
@@ -41,14 +43,23 @@ class Checkpoint:
                 b, e = v["data_offsets"]
                 self.tensors[k] = (f, v["dtype"], tuple(v["shape"]), base + b, e - b)
 
-    def _map(self, f):
-        m = self.maps.get(f)
-        if m is None:
+    def _fd(self, f):
+        fd = self.fds.get(f)
+        if fd is None:
             fd = os.open(os.path.join(self.dir, f), os.O_RDONLY)
-            m = mmap.mmap(fd, 0, prot=mmap.PROT_READ)
-            os.close(fd)
-            self.maps[f] = m
-        return m
+            self.fds[f] = fd
+        return fd
+
+    def _read(self, f, off, nb):
+        buf = bytearray(nb)
+        mv = memoryview(buf)
+        fd, got = self._fd(f), 0
+        while got < nb:
+            r = os.preadv(fd, [mv[got:]], off + got)
+            if r <= 0:
+                raise IOError(f"short read from {f} at {off + got}")
+            got += r
+        return buf
 
     def has(self, name):
         return name in self.tensors
@@ -57,18 +68,27 @@ class Checkpoint:
         return self.tensors[name]
 
     def get(self, name) -> torch.Tensor:
-        """Zero-copy view (read-only memory; never write into it)."""
+        """Owned copy of the whole tensor."""
         f, dt, shape, off, nb = self.tensors[name]
-        m = self._map(f)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            t = torch.frombuffer(m, dtype=torch.uint8, count=nb, offset=off)
+        t = torch.frombuffer(self._read(f, off, nb), dtype=torch.uint8) if nb else torch.empty(0, dtype=torch.uint8)
         if dt != "U8":
             t = t.view(_DT[dt])
         return t.reshape(shape) if len(shape) else t.reshape(())
 
+    def rows(self, name, r0, r1) -> torch.Tensor:
+        """Owned copy of rows [r0, r1) of a tensor (first dimension)."""
+        f, dt, shape, off, nb = self.tensors[name]
+        rb = nb // shape[0]
+        t = torch.frombuffer(self._read(f, off + r0 * rb, (r1 - r0) * rb), dtype=torch.uint8)
+        if dt != "U8":
+            t = t.view(_DT[dt])
+        return t.reshape((r1 - r0,) + shape[1:])
+
     def lm(self, name):
         return self.get(P + name)
+
+    def lm_rows(self, name, r0, r1):
+        return self.rows(P + name, r0, r1)
 
 
 _CK = None

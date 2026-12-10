@@ -184,3 +184,19 @@ Phase 1 measured that the model has **discrete decisions with near-exact ties** 
 2. **Decision audit:** in free-running mode every decision where engine and reference differ must be a documented near-tie (relative score gap < 1e-5 in the reference's own FP32 values). A disagreement on a non-tie is a bug.
 3. Free-running numbers (cos/KLD/top-1, greedy stream agreement) are still reported, as information.
 Bit-exactness claims (Locks 2 and 3) are unaffected: they compare the engine with itself and remain bitwise.
+
+## 8. Host-RAM guardrails (added after the 04:57 OOM kill, 2026-12-10; binding for all phases)
+The first Phase 2 run was killed by the kernel OOM killer: `ref/run_ref.py` reached 27.5 GiB RSS replaying a 2,224-token prompt (unbounded FP32 weight cache ~8.6 GiB + 384-expert cache ~4.6 GiB + full-sequence residual capture + full-sequence logits + quadratic `torch.cat` growth of KV).
+1. **Python reference RSS < 6 GiB at all times.** Everything under `torch.inference_mode()`. One layer's weights live at a time (`safetensors.safe_open(..., framework="pt", device="cpu")` or mmap slices), `del` + `gc.collect()` after each layer. MoE: router first, then dequantise ONLY the selected top-8 experts of the active tokens (small bounded cache, ≤ 32 experts). No FP32 weight cache across layers. No full-sequence FP32 duplicates: long prompts are processed layer-by-layer over bounded chunks with residuals spilled to disk (memmap), logits/residual dumps only for the requested positions, KV preallocated (no repeated `cat`). `lm_head` applied only to dumped positions. Every reference entry point sets a hard `RLIMIT_AS`/RSS self-check (abort with a clear message above 6 GiB) and prints peak RSS at exit.
+2. **Builds: `cmake --build … -j 4` at most.**
+3. **Never run the Python reference and the HIP engine concurrently.** Run one, write dumps to `logs/`, exit, then run the other / the comparison.
+4. Engine host memory is budgeted against **MemAvailable at start** (pinned arena 16.9 GiB + warm KV pool cap + 2 GiB reserve); refuse to start rather than overcommit.
+
+### 8.1 Decision-audit threshold (replaces the 1e-5 in §7.1 item 2)
+Measured in Phase 2 (`logs/p2/replay/summary.log`): the reference against itself with different chunking changes the relative gap at the top-8 boundary by up to 5.8e-4 (p99 2.3e-4) and flips decisions with relative gap up to 6.7e-5. 1e-5 was below the reference's own noise. Rule: in **replay mode** (reference follows the engine's decisions and shadows each one with its own), every shadow disagreement must have relative gap < 1e-3; disagreements in free-running mode downstream of an earlier flip are not judged. Any clean disagreement ≥ 1e-3 is a bug.
+
+### 8.2 Decision audit — adjudication by provenance (Phase 2 result)
+On the 2,224-token case 3 of 90,690 replayed decisions exceed the 1e-3 rule of §8.1 (max 1.73e-3). The numeric rule stays as written and is reported as FAILED for those 3. Each is additionally adjudicated, and must be explained by one of:
+(a) router decision: the reference flips the same decision against itself when only its chunk size changes;
+(b) block-set decision: the reference, given the engine's BF16 block-key bytes, reproduces the engine's selection exactly (`ref/keycheck.py`).
+A disagreement explained by neither is a bug. Phase 2: all 3 explained (1 by (a); 2 by (b), where (b) holds for 41/41 block-set disagreements). Measured reference self-noise at 2.2K context: router gap moves up to 2.5e-3, block-score gap up to 5.6e-3.

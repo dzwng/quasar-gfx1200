@@ -1,0 +1,408 @@
+#include "kv_store.hpp"
+
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <filesystem>
+#include <sstream>
+#include <unordered_map>
+
+namespace qsr {
+
+using k::kUnitBytes;
+
+void KvStore::Lru::unlink(int s) {
+  const int p = prev[s], n = next[s];
+  if (p >= 0) next[p] = n;
+  else if (head == s) head = n;
+  if (n >= 0) prev[n] = p;
+  else if (tail == s) tail = p;
+  prev[s] = next[s] = -1;
+}
+void KvStore::Lru::push_front(int s) {
+  prev[s] = -1;
+  next[s] = head;
+  if (head >= 0) prev[head] = s;
+  head = s;
+  if (tail < 0) tail = s;
+}
+
+KvStore::KvStore(const KvConfig& c, DeviceArena& arena, hipStream_t s) : c_(c), s_(s) {
+  if (c_.max_ctx < 4 || c_.max_ctx % 4) fail("--max-ctx must be a positive multiple of 4");
+  if (c_.frontier_tokens < 64 || (c_.frontier_tokens & (c_.frontier_tokens - 1)))
+    fail("frontier ring must be a power of two >= 64 tokens");
+  if (c_.stage_units < kIdxTopBlocks + 1) fail("--kv-stage-units must be >= 513");
+  max_blocks_ = c_.max_ctx / 4;
+  fcap_units_ = c_.frontier_tokens / 4;
+  fr_units_ = arena.alloc_n<uint8_t>(size_t(kNumQsa) * fcap_units_ * kUnitBytes, "kv_frontier");
+  fr_rawk_ = arena.alloc_n<k::bf16>(size_t(kNumQsa) * c_.frontier_tokens * kIdxD, "kv_frontier");
+  fr_bk_ = arena.alloc_n<k::bf16>(size_t(kNumQsa) * fcap_units_ * kIdxD, "kv_frontier");
+  bk_ = arena.alloc_n<k::bf16>(size_t(kNumQsa) * max_blocks_ * kIdxD, "indexer_keys");
+  stage_ = arena.alloc_n<uint8_t>(size_t(c_.stage_units) * kUnitBytes, "kv_staging");
+  HIP_CHECK(hipMemset(fr_units_, 0, size_t(kNumQsa) * fcap_units_ * kUnitBytes));
+  HIP_CHECK(hipMemset(fr_rawk_, 0, size_t(kNumQsa) * c_.frontier_tokens * kIdxD * 2));
+  HIP_CHECK(hipMemset(fr_bk_, 0, size_t(kNumQsa) * fcap_units_ * kIdxD * 2));
+  HIP_CHECK(hipMemset(bk_, 0, size_t(kNumQsa) * max_blocks_ * kIdxD * 2));
+  HIP_CHECK(hipMemset(stage_, 0, size_t(c_.stage_units) * kUnitBytes));
+  const int64_t nkeys = int64_t(kNumQsa) * max_blocks_;
+  if (!c_.paged) {
+    flat_ = arena.alloc_n<uint8_t>(size_t(nkeys) * kUnitBytes, "kv_contiguous");
+    HIP_CHECK(hipMemset(flat_, 0, size_t(nkeys) * kUnitBytes));
+    return;
+  }
+  // ---- tier 1
+  hot_units_ = std::max<int64_t>(1, c_.hot_units);
+  hot_ = arena.alloc_n<uint8_t>(size_t(hot_units_) * kUnitBytes, "kv_hot");
+  hot_slot_dev_ = arena.alloc_n<int>(size_t(nkeys), "kv_hot_table");
+  HIP_CHECK(hipMemset(hot_slot_dev_, 0, size_t(nkeys) * 4));
+  hot_of_.assign(size_t(nkeys), -1);
+  hot_key_.assign(size_t(hot_units_), -1);
+  hot_pin_.assign(size_t(hot_units_), 0);
+  hot_free_.reserve(size_t(hot_units_));
+  for (int64_t i = hot_units_ - 1; i >= 0; --i) hot_free_.push_back(int(i));
+  hot_count_.assign(kNumQsa, 0);
+  hot_lru_.init(hot_units_);
+  // ---- tier 2
+  // Host budget (ARCHITECTURE_LOCK §8 item 4): the warm pool cap plus the engine's other pinned buffers
+  // (<= 256 MiB reserve) must fit in MemAvailable at start minus 2 GiB; refuse to start rather than overcommit.
+  const long long avail = mem_available_bytes();
+  const long long budget = avail > 0 ? avail - (2ll << 30) - (256ll << 20) : (1ll << 30);
+  if (c_.warm_units > 0) {
+    warm_cap_ = c_.warm_units;
+    if (warm_cap_ * kUnitBytes > budget)
+      fail("--kv-warm-* " + std::to_string(warm_cap_ * kUnitBytes >> 20) + " MiB exceeds the host budget (MemAvailable " +
+           std::to_string(avail >> 20) + " MiB - 2 GiB reserve - 256 MiB engine pinned buffers); refusing to start");
+  } else {
+    long long cap = std::min<long long>(6ll << 30, budget);
+    if (cap < (64ll << 20)) fail("host MemAvailable too low for the warm KV pool (need >= 2.3 GiB free); refusing to start");
+    warm_cap_ = cap / kUnitBytes;
+  }
+  warm_chunk_units_ = std::min<int64_t>(warm_cap_, 8192);  // 64 MiB pinned chunks
+  warm_of_.assign(size_t(nkeys), -1);
+  persisted_.assign(size_t(nkeys), 0);
+  warm_key_.assign(size_t(warm_cap_), -1);
+  warm_lru_.init(warm_cap_);
+}
+
+KvStore::~KvStore() {
+  for (uint8_t* p : warm_chunks_) (void)hipHostFree(p);
+}
+
+k::QsaFrontier KvStore::frontier(int qi) const {
+  k::QsaFrontier f;
+  f.units = fr_units_ + size_t(qi) * fcap_units_ * kUnitBytes;
+  f.rawk = fr_rawk_ + size_t(qi) * c_.frontier_tokens * kIdxD;
+  f.bk = fr_bk_ + size_t(qi) * fcap_units_ * kIdxD;
+  f.fcap_units = fcap_units_;
+  return f;
+}
+
+void KvStore::append(int M) {
+  if (n_total_ + M > c_.max_ctx) fail("context full (--max-ctx " + std::to_string(c_.max_ctx) + ")");
+  if (n_total_ + M - nb_commit() * 4 > c_.frontier_tokens)
+    fail("KV frontier ring overflow (uncommitted tokens + partial block > frontier capacity)");
+  n_total_ += M;
+}
+
+void KvStore::rollback_to(int len) {
+  if (len < n_commit_ || len > n_total_) fail("rollback_to: length outside [committed, total]");
+  n_total_ = len;
+}
+
+void KvStore::sync_if_pending() {
+  if (!async_pending_) return;
+  HIP_CHECK(hipStreamSynchronize(s_));
+  ++cnt_.stream_syncs;
+  async_pending_ = false;
+}
+
+void KvStore::ensure_cold() {
+  if (cold_) return;
+  std::filesystem::create_directories(c_.cold_dir);
+  const std::string path = c_.cold_dir + "/kv_cold_" + std::to_string(::getpid()) + ".bin";
+  cold_ = std::make_unique<BlockFile>(path, uint64_t(kNumQsa) * max_blocks_ * kUnitBytes);
+  if (c_.verbose)
+    std::printf("[kv] cold tier engaged: %s (%s, sparse %.2f GiB)\n", path.c_str(), cold_->backend(),
+                gib(size_t(kNumQsa) * max_blocks_ * kUnitBytes));
+}
+
+int KvStore::warm_place(int64_t kk) {
+  int slot;
+  if (!warm_free_.empty()) {
+    slot = warm_free_.back();
+    warm_free_.pop_back();
+  } else if (warm_alloc_ < warm_cap_) {
+    const int64_t n = std::min<int64_t>(warm_chunk_units_, warm_cap_ - warm_alloc_);
+    uint8_t* p = nullptr;
+    HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&p), size_t(warm_chunk_units_) * kUnitBytes, hipHostMallocDefault));
+    warm_chunks_.push_back(p);
+    for (int64_t i = warm_alloc_ + n - 1; i > warm_alloc_; --i) warm_free_.push_back(int(i));
+    slot = int(warm_alloc_);
+    warm_alloc_ += n;
+  } else {  // tier 2 full: drop the LRU block, persisting it to tier 3 first
+    slot = warm_lru_.tail;
+    if (slot < 0) fail("warm pool has no evictable block");
+    const int64_t victim = warm_key_[size_t(slot)];
+    if (!persisted_[size_t(victim)]) {
+      ensure_cold();
+      sync_if_pending();  // the victim's D2H copy must have landed
+      BlockFile::Op op{uint64_t(victim) * kUnitBytes, warm_ptr(slot), uint32_t(kUnitBytes), true};
+      cold_->run(&op, 1);
+      persisted_[size_t(victim)] = 1;
+      ++cnt_.cold_writes;
+      cnt_.bytes_cold_write += kUnitBytes;
+    }
+    warm_lru_.unlink(slot);
+    warm_of_[size_t(victim)] = -1;
+    ++cnt_.warm_evictions;
+  }
+  warm_key_[size_t(slot)] = kk;
+  warm_of_[size_t(kk)] = slot;
+  warm_lru_.push_front(slot);
+  return slot;
+}
+
+int KvStore::hot_alloc() {
+  if (!hot_free_.empty()) {
+    const int s = hot_free_.back();
+    hot_free_.pop_back();
+    return s;
+  }
+  int s = hot_lru_.tail;
+  while (s >= 0 && hot_pin_[size_t(s)] == epoch_) s = hot_lru_.prev[size_t(s)];
+  if (s < 0) fail("hot KV cache: every slot pinned");
+  const int64_t victim = hot_key_[size_t(s)];
+  hot_lru_.unlink(s);
+  hot_of_[size_t(victim)] = -1;
+  hot_count_[size_t(victim / max_blocks_)]--;
+  hot_key_[size_t(s)] = -1;
+  ++cnt_.hot_evictions;
+  return s;
+}
+
+void KvStore::flush_table() {
+  if (table_updates_.empty()) return;
+  {  // keep only the last update per index (one launch must not write an index twice)
+    std::vector<std::pair<int, int>> u;
+    u.reserve(table_updates_.size());
+    std::unordered_map<int, int> last;
+    for (auto& p : table_updates_) last[p.first] = p.second;
+    for (auto& p : last) u.push_back(p);
+    table_updates_.swap(u);
+  }
+  size_t i = 0;
+  while (i < table_updates_.size()) {
+    k::IntScatter sc;
+    int n = 0;
+    for (; i < table_updates_.size() && n < 256; ++i, ++n) {
+      sc.idx[n] = table_updates_[i].first;
+      sc.val[n] = table_updates_[i].second;
+    }
+    k::scatter_ints(hot_slot_dev_, sc, n, s_);
+  }
+  table_updates_.clear();
+}
+
+void KvStore::commit(int n) {
+  if (n < n_commit_ || n > n_total_) fail("commit: length outside [committed, total]");
+  const int b0 = nb_commit(), b1 = n / 4;
+  n_commit_ = n;
+  if (b1 <= b0) return;
+  for (int qi = 0; qi < kNumQsa; ++qi) {
+    // indexer block keys: frontier ring -> indexer key array (runs without ring wrap)
+    for (int b = b0; b < b1;) {
+      const int fb = b & (fcap_units_ - 1);
+      const int run = std::min(b1 - b, fcap_units_ - fb);
+      HIP_CHECK(hipMemcpyAsync(bk_ + (size_t(qi) * max_blocks_ + b) * kIdxD,
+                               fr_bk_ + (size_t(qi) * fcap_units_ + fb) * kIdxD, size_t(run) * kIdxD * 2,
+                               hipMemcpyDeviceToDevice, s_));
+      if (!c_.paged) {
+        HIP_CHECK(hipMemcpyAsync(flat_ + (size_t(qi) * max_blocks_ + b) * kUnitBytes, fr_unit(qi, b),
+                                 size_t(run) * kUnitBytes, hipMemcpyDeviceToDevice, s_));
+        cnt_.bytes_d2d += size_t(run) * kUnitBytes;
+      }
+      b += run;
+    }
+    if (!c_.paged) continue;
+    ++epoch_;  // slots written by the pending copy batch are pinned until the batch is launched
+    hot_pinned_ = 0;
+    k::UnitCopy uc;
+    int nc = 0;
+    for (int b = b0; b < b1; ++b) {
+      if (hot_pinned_ >= hot_units_) {
+        k::copy_units(uc, nc, s_);
+        cnt_.bytes_d2d += size_t(nc) * kUnitBytes;
+        nc = 0;
+        ++epoch_;
+        hot_pinned_ = 0;
+      }
+      const int64_t kk = key(qi, b);
+      // tier 2: every completed block
+      const int ws = warm_place(kk);
+      HIP_CHECK(hipMemcpyAsync(warm_ptr(ws), fr_unit(qi, b), kUnitBytes, hipMemcpyDeviceToHost, s_));
+      async_pending_ = true;
+      persisted_[size_t(kk)] = 0;
+      ++cnt_.warm_writes;
+      cnt_.bytes_d2h += kUnitBytes;
+      // tier 1: recently created blocks are likely to be selected
+      const int hs = hot_alloc();
+      hot_key_[size_t(hs)] = kk;
+      hot_of_[size_t(kk)] = hs;
+      hot_count_[size_t(qi)]++;
+      hot_lru_.push_front(hs);
+      hot_pin_[size_t(hs)] = epoch_;
+      ++hot_pinned_;
+      table_updates_.push_back({int(kk), hs});
+      uc.src[nc] = fr_unit(qi, b);
+      uc.dst[nc] = hot_ptr(hs);
+      if (++nc == k::kMaxCopyUnits) {
+        k::copy_units(uc, nc, s_);
+        cnt_.bytes_d2d += size_t(nc) * kUnitBytes;
+        nc = 0;
+        ++epoch_;
+        hot_pinned_ = 0;
+      }
+    }
+    k::copy_units(uc, nc, s_);
+    cnt_.bytes_d2d += size_t(nc) * kUnitBytes;
+  }
+}
+
+bool KvStore::device_gather_ok(int qi) const { return !c_.paged || hot_count_[size_t(qi)] == nb_commit(); }
+
+void KvStore::gather_single_dev(int qi, const int* sel_dev, int pos, k::AttnRow* row_dev, int* list_dev) {
+  if (c_.paged) flush_table();
+  k::gather_single(sel_dev, pos, c_.paged ? nullptr : flat_ + size_t(qi) * max_blocks_ * kUnitBytes,
+                   c_.paged ? hot_ : nullptr, c_.paged ? hot_slot_dev_ + size_t(qi) * max_blocks_ : nullptr,
+                   nb_commit(), frontier(qi), stage_, row_dev, list_dev, s_);
+  ++cnt_.device_gathers;
+}
+
+void KvStore::gather(int qi, const int* blocks, int n) {
+  if (n > c_.stage_units) fail("gather: more units than the staging buffer");
+  ++cnt_.host_gathers;
+  cnt_.gathered_units += uint64_t(n);
+  const int nbc = nb_commit();
+  ++epoch_;
+  hot_pinned_ = 0;
+  k::UnitCopy uc;
+  int nc = 0;
+  auto flush = [&]() {
+    k::copy_units(uc, nc, s_);
+    cnt_.bytes_d2d += size_t(nc) * kUnitBytes;
+    nc = 0;
+    ++epoch_;  // copies are stream-ordered before any later overwrite of these slots
+    hot_pinned_ = 0;
+  };
+  for (int i = 0; i < n; ++i) {
+    const int b = blocks[i];
+    const uint8_t* src;
+    if (b >= nbc) {
+      src = fr_unit(qi, b);
+    } else if (!c_.paged) {
+      src = flat_ + (size_t(qi) * max_blocks_ + b) * kUnitBytes;
+    } else {
+      const int64_t kk = key(qi, b);
+      int hs = hot_of_[size_t(kk)];
+      if (hs >= 0) {
+        ++cnt_.hot_hits;
+        hot_lru_.touch(hs);
+      } else {
+        ++cnt_.hot_misses;
+        if (hot_pinned_ >= hot_units_) flush();
+        hs = hot_alloc();
+        int ws = warm_of_[size_t(kk)];
+        if (ws >= 0) {
+          warm_lru_.touch(ws);
+          ++cnt_.warm_fetches;
+        } else {
+          // tier 3 -> tier 2, batched: this block and the next cold-only blocks of this gather (up to a quarter
+          // of the warm pool, so none of them can be evicted before it is consumed below) in one io_uring
+          // submission after one stream sync.
+          if (!persisted_[size_t(kk)] || !cold_) fail("KV block missing from every tier (bug)");
+          const int lim = int(std::max<int64_t>(1, std::min<int64_t>(64, warm_cap_ / 4)));
+          std::vector<int64_t> keys;
+          for (int j = i; j < n && int(keys.size()) < lim; ++j) {
+            if (blocks[j] >= nbc) break;
+            const int64_t kj = key(qi, blocks[j]);
+            if (hot_of_[size_t(kj)] < 0 && warm_of_[size_t(kj)] < 0) keys.push_back(kj);
+          }
+          std::vector<int> slots;
+          for (int64_t kj : keys) slots.push_back(warm_place(kj));
+          sync_if_pending();  // no pending transfer may still read/write these warm slots
+          std::vector<BlockFile::Op> ops;
+          for (size_t j = 0; j < keys.size(); ++j) {
+            if (!persisted_[size_t(keys[j])]) fail("KV block missing from every tier (bug)");
+            ops.push_back(BlockFile::Op{uint64_t(keys[j]) * kUnitBytes, warm_ptr(slots[j]), uint32_t(kUnitBytes), false});
+          }
+          cold_->run(ops.data(), int(ops.size()));
+          cnt_.cold_fetches += ops.size();
+          cnt_.bytes_cold_read += ops.size() * kUnitBytes;
+          ws = warm_of_[size_t(kk)];
+        }
+        HIP_CHECK(hipMemcpyAsync(hot_ptr(hs), warm_ptr(ws), kUnitBytes, hipMemcpyHostToDevice, s_));
+        async_pending_ = true;
+        cnt_.bytes_h2d += kUnitBytes;
+        hot_key_[size_t(hs)] = kk;
+        hot_of_[size_t(kk)] = hs;
+        hot_count_[size_t(qi)]++;
+        hot_lru_.push_front(hs);
+        table_updates_.push_back({int(kk), hs});
+      }
+      if (hot_pin_[size_t(hs)] != epoch_) {
+        hot_pin_[size_t(hs)] = epoch_;
+        ++hot_pinned_;
+      }
+      src = hot_ptr(hs);
+    }
+    uc.src[nc] = src;
+    uc.dst[nc] = stage_ + size_t(i) * kUnitBytes;
+    if (++nc == k::kMaxCopyUnits) flush();
+  }
+  if (nc) flush();
+}
+
+void KvStore::read_committed_unit(int qi, int b, uint8_t* dst) {
+  if (b >= nb_commit()) fail("read_committed_unit: block not committed");
+  HIP_CHECK(hipStreamSynchronize(s_));
+  async_pending_ = false;
+  if (!c_.paged) {
+    HIP_CHECK(hipMemcpy(dst, flat_ + (size_t(qi) * max_blocks_ + b) * kUnitBytes, kUnitBytes, hipMemcpyDeviceToHost));
+    return;
+  }
+  const int64_t kk = key(qi, b);
+  if (warm_of_[size_t(kk)] >= 0) {
+    std::memcpy(dst, warm_ptr(warm_of_[size_t(kk)]), kUnitBytes);
+  } else {
+    if (!persisted_[size_t(kk)] || !cold_) fail("KV block missing from every tier (bug)");
+    BlockFile::Op op{uint64_t(kk) * kUnitBytes, dst, uint32_t(kUnitBytes), false};
+    cold_->run(&op, 1);
+  }
+}
+
+void KvStore::read_frontier_unit(int qi, int b, uint8_t* dst) {
+  HIP_CHECK(hipStreamSynchronize(s_));
+  HIP_CHECK(hipMemcpy(dst, fr_unit(qi, b), kUnitBytes, hipMemcpyDeviceToHost));
+}
+
+void KvStore::read_frontier_rawk(int qi, int pos, uint8_t* dst) {
+  HIP_CHECK(hipStreamSynchronize(s_));
+  HIP_CHECK(hipMemcpy(dst, fr_rawk_ + (size_t(qi) * c_.frontier_tokens + (pos & (c_.frontier_tokens - 1))) * kIdxD,
+                      kIdxD * 2, hipMemcpyDeviceToHost));
+}
+
+std::string KvStore::describe() const {
+  std::ostringstream o;
+  if (!c_.paged) {
+    o << "contiguous (flat VRAM " << mib(size_t(kNumQsa) * max_blocks_ * kUnitBytes) << " MiB)";
+  } else {
+    o << "paged: hot " << hot_units_ << " blocks (" << mib(size_t(hot_units_) * kUnitBytes) << " MiB VRAM), warm cap "
+      << warm_cap_ << " blocks (" << mib(size_t(warm_cap_) * kUnitBytes) << " MiB pinned, grows on demand), cold dir "
+      << c_.cold_dir;
+  }
+  o << ", frontier " << c_.frontier_tokens << " tok/layer, staging " << c_.stage_units << " units";
+  return o.str();
+}
+
+}  // namespace qsr

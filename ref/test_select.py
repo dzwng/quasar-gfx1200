@@ -42,4 +42,6 @@ def main(path):
 
 
 if __name__ == "__main__":
+    import memguard  # ARCHITECTURE_LOCK §8.1: RSS < 6 GiB self-limit, peak RSS printed at exit
+    memguard.install(6.0, "test_select")
     sys.exit(0 if main(sys.argv[1]) else 1)

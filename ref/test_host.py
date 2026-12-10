@@ -71,6 +71,8 @@ def test_pack(L, e, bin_path):
 
 
 if __name__ == "__main__":
+    import memguard  # ARCHITECTURE_LOCK §8.1: RSS < 6 GiB self-limit, peak RSS printed at exit
+    memguard.install(6.0, "test_host")
     if sys.argv[1] == "ple":
         sys.exit(0 if test_ple(sys.argv[2], sys.argv[3]) else 1)
     if sys.argv[1] == "pack":

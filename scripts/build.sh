@@ -7,6 +7,6 @@ GEN="Unix Makefiles"
 command -v ninja >/dev/null 2>&1 && GEN="Ninja"
 {
   cmake -S . -B build -G "$GEN" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=hipcc
-  cmake --build build -j "$(nproc)"
+  cmake --build build -j 4
 } > logs/build.log 2>&1 || { grep -i -E "error" logs/build.log | head -n 40; tail -n 20 logs/build.log; exit 1; }
 tail -n 3 logs/build.log

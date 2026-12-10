@@ -6,7 +6,10 @@ Prints the number of identical leading tokens and, at the first divergence, both
 """
 import argparse
 import json
+import os
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 
 def parse_engine(path):
@@ -44,4 +47,6 @@ def main():
 
 
 if __name__ == "__main__":
+    import memguard  # ARCHITECTURE_LOCK §8.1: RSS < 6 GiB self-limit, peak RSS printed at exit
+    memguard.install(6.0, "greedy_cmp")
     sys.exit(main())

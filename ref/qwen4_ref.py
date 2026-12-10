@@ -11,16 +11,28 @@ Qwen4ExpTextNGramEmbedding._shift_right_ignore_eos). Semantics (= the engine's s
     block keys rounded to BF16 at the cache boundary (block key = BF16(mean of 4 BF16 raw keys) ->
     k_layernorm -> RoPE at the block's first position -> BF16);
   * GDN recurrent state and conv state FP32.
+
+Bounded host memory (ARCHITECTURE_LOCK §8.1, RSS < 6 GiB): exactly one layer's weights are resident at a time
+(Weights.drop() after every layer); routed experts are dequantised one at a time, only for selected experts;
+KV / indexer keys are preallocated (BF16 storage of BF16-valued data, exact); prompts are processed
+layer-by-layer (Model.prefill) over bounded chunks with the 8192-wide residual stream in a disk memmap, and
+lm_head is streamed by vocabulary slices for the requested rows only. Per-(layer, chunk) arithmetic is the
+same as the chunk-major forward with the same chunk size, so both orders give identical numbers.
 """
+import gc
 import math
+import os
 import types
 from collections import OrderedDict
+
+import numpy as np
 
 import torch
 import torch.nn.functional as F
 
 from transformers.models.qwen4_exp import modeling_qwen4_exp as hf
 
+import memguard
 from ckpt import ckpt
 
 H = 2048
@@ -90,31 +102,35 @@ def apply_rope(x, cos, sin):
 
 
 class Weights:
-    """BF16 weights widened to FP32 on first use (cached; dense part ~8.6 GiB FP32 if all cached)."""
+    """BF16 weights widened to FP32 on use. Layer-scoped: drop() releases everything after each layer."""
 
-    def __init__(self, cache_f32=True, nibble="lo", expert_cache=384, fp8="fn"):
+    def __init__(self, nibble="lo", expert_cache=32, fp8="fn"):
         self.ck = ckpt()
         # fp8: 'fn' = OCP float8_e4m3fn (bias 7, the checkpoint dtype F8_E4M3); 'fnuz' = the alternative
         # e4m3fnuz reading (bias 8 -> every value halves), kept only as the negative control of the proof.
         self.fp8_mul = 1.0 if fp8 == "fn" else 0.5
-        self.cache_f32 = cache_f32
         self.c = {}
         self.nibble = nibble
         self.lut2 = LUT2[nibble]
         self.exp_cache = OrderedDict()
-        self.exp_cap = expert_cache
+        self.exp_cap = min(int(expert_cache), 32)
         self.exp_loads = 0
 
     def f(self, name):
         t = self.c.get(name)
         if t is None:
             t = self.ck.lm(name).float()
-            if self.cache_f32:
-                self.c[name] = t
+            self.c[name] = t
         return t
 
     def raw(self, name):
         return self.ck.lm(name)
+
+    def drop(self):
+        self.c.clear()
+        self.exp_cache.clear()
+        gc.collect()
+        memguard.check()
 
     def _deq(self, base):
         wq = self.ck.lm(base + ".weight")  # U8 (R, C/2)
@@ -141,22 +157,27 @@ class Weights:
 
 
 class Cache:
-    def __init__(self):
+    """maxlen = largest number of tokens this cache will hold (preallocated; BF16 storage of BF16 values)."""
+
+    def __init__(self, maxlen):
+        self.maxlen = maxlen
         self.n = 0
         self.tokens = []
         self.conv = {}  # GDN: (3, 8192) previous conv inputs
         self.S = {}  # GDN: (1, 32, 128, 128) FP32
-        self.K = {}  # QSA: (n, 2, 256) BF16-valued FP32
+        self.K = {}  # QSA: (maxlen, 2, 256) BF16
         self.V = {}
-        self.rawk = {}  # indexer raw keys (n, 128) BF16-valued
-        self.bk = {}  # indexer block keys (nb, 128) BF16-valued
+        self.rawk = {}  # indexer raw keys (maxlen, 128) BF16
+        self.bk = {}  # indexer block keys (maxlen // 4, 128) BF16
+        self.nbk = {}  # number of block keys computed
         self.ple_state = torch.zeros(PLE_STATE, WIDTH)
         for L in range(NL):
             if is_qsa(L):
-                self.K[L] = torch.zeros(0, NKVH, HD)
-                self.V[L] = torch.zeros(0, NKVH, HD)
-                self.rawk[L] = torch.zeros(0, IDX_D)
-                self.bk[L] = torch.zeros(0, IDX_D)
+                self.K[L] = torch.zeros(maxlen, NKVH, HD, dtype=torch.bfloat16)
+                self.V[L] = torch.zeros(maxlen, NKVH, HD, dtype=torch.bfloat16)
+                self.rawk[L] = torch.zeros(maxlen, IDX_D, dtype=torch.bfloat16)
+                self.bk[L] = torch.zeros(maxlen // BLK + 1, IDX_D, dtype=torch.bfloat16)
+                self.nbk[L] = 0
             else:
                 self.conv[L] = torch.zeros(3, 8192)
                 self.S[L] = torch.zeros(1, NVH, DK, DV)
@@ -169,17 +190,60 @@ def select_blocks(scores, k):
 
 
 class Model:
-    def __init__(self, nibble="lo", cache_f32=True, act_bf16=False, fp8="fn", norm_topk=True):
-        self.w = Weights(cache_f32=cache_f32, nibble=nibble, fp8=fp8)
+    def __init__(self, nibble="lo", act_bf16=False, fp8="fn", norm_topk=True, spill_dir="logs/ref_spill"):
+        self.w = Weights(nibble=nibble, fp8=fp8)
+        self.spill_dir = spill_dir
         self.norm_topk = norm_topk  # norm_topk_prob: absent from config.json, class default True
         self.act_bf16 = act_bf16  # informational mode: round linear inputs/outputs to BF16 (HF bf16-like)
         ck = self.w.ck
         pe = "layers.1.ple.ple_embedding."
-        self.ple_mult = ck.lm(pe + "layer_multipliers").clone()
-        self.ple_sizes = ck.lm(pe + "ngram_heads_vocab_sizes").clone()
-        self.ple_offs = ck.lm(pe + "ngram_heads_offsets").clone()
-        self.ple_scale = ck.lm(pe + "ngram_embedding.weight_scale").clone().float()
+        self.ple_mult = ck.lm(pe + "layer_multipliers")
+        self.ple_sizes = ck.lm(pe + "ngram_heads_vocab_sizes")
+        self.ple_offs = ck.lm(pe + "ngram_heads_offsets")
+        self.ple_scale = ck.lm(pe + "ngram_embedding.weight_scale").float()
         self.stats = {"routed": {}}
+        # Replayed-decision parity (ARCHITECTURE_LOCK §7.1). replay = ref/decisions.Decisions of the engine;
+        # audit_mode 'replay': use the engine's decisions (and audit the reference's own choice against them);
+        # 'free': use the reference's own decisions and audit them against the engine's.
+        self.replay = None
+        self.audit_mode = None
+        self.audit = []
+        self.n_router_dec = 0
+        self.n_block_dec = 0
+        self._tok_checked = 0
+        self.n_skipped = 0
+        self.save_scores = False  # keep every router probability row and active block-score row (noise study)
+        self.saved_router = {}  # (layer, pos) -> np.float32[256]
+        self.saved_blocks = {}  # (layer, pos) -> np.float32[nb]
+        self.saved_iq = {}  # (layer, pos) -> np.float32[4, 128] indexer query (selection-active positions)
+
+    def _dec_ok(self, pos, cache):  # noqa: C901
+        """True if the engine's decisions at `pos` apply: the engine processed this position with the same token
+        history (free mode stops auditing after the first token divergence; replay mode requires it)."""
+        ok = pos in self.replay.tokens and all(
+            self.replay.tokens.get(p) == cache.tokens[p] for p in range(self._tok_checked, pos + 1))
+        if ok:
+            self._tok_checked = pos + 1
+        if not ok and self.audit_mode == "replay":
+            raise RuntimeError(f"replay: no engine decision for position {pos} with this token history")
+        if not ok:
+            self.n_skipped += 1
+        return ok
+
+    def _audit(self, kind, layer, pos, values, own, eng):
+        """Record a disagreement between the reference's own top-k (own) and the engine's (eng).
+        gap = (max over ref-only of v) - (min over engine-only of v), in the reference's FP32 values."""
+        so, se = set(int(i) for i in own), set(int(i) for i in eng)
+        if so == se:
+            return
+        a, b = sorted(so - se), sorted(se - so)
+        va = [float(values[i]) for i in a]
+        vb = [float(values[i]) for i in b]
+        top = max(va)
+        gap = top - min(vb)
+        rel = gap / abs(top) if top != 0 else (0.0 if gap == 0 else float("inf"))
+        self.audit.append({"kind": kind, "layer": layer, "pos": pos, "ref_only": a, "eng_only": b,
+                           "ref_values": va, "eng_values": vb, "gap_abs": gap, "gap_rel": rel})
 
     # ------------------------------------------------------------------ helpers
     def lin(self, x, name):
@@ -231,9 +295,8 @@ class Model:
         return self.lin(x.reshape(T, NVH * DV), p + ".out_proj")
 
     # ------------------------------------------------------------------ QSA
-    def qsa(self, L, h, cache):
+    def qsa(self, L, h, cache, p0):
         T = h.shape[0]
-        p0 = cache.n
         pos = torch.arange(p0, p0 + T)
         cos, sin = rope_cos_sin(pos)
         p = f"layers.{L}.self_attn"
@@ -242,16 +305,14 @@ class Model:
         iq = qk[:, : IDX_H * IDX_D].reshape(T, IDX_H, IDX_D)
         iq = rms(iq, self.w.f(p + ".indexer.q_layernorm.weight"))
         iq = apply_rope(iq, cos, sin)
-        cache.rawk[L] = torch.cat([cache.rawk[L], bf16r(qk[:, IDX_H * IDX_D:])], dim=0)
+        cache.rawk[L][p0:p0 + T] = qk[:, IDX_H * IDX_D:].to(torch.bfloat16)
         nb_total = (p0 + T) // BLK
-        new_bk = []
-        for blk in range(cache.bk[L].shape[0], nb_total):
-            pooled = bf16r(cache.rawk[L][blk * BLK:(blk + 1) * BLK].mean(dim=0, keepdim=True))
+        for blk in range(cache.nbk[L], nb_total):
+            pooled = bf16r(cache.rawk[L][blk * BLK:(blk + 1) * BLK].float().mean(dim=0, keepdim=True))
             kn = rms(pooled, self.w.f(p + ".indexer.k_layernorm.weight"))  # (1, 128)
             c, s = rope_cos_sin(torch.tensor([blk * BLK]))
-            new_bk.append(bf16r(apply_rope(kn[:, None, :], c, s)[:, 0, :]))
-        if new_bk:
-            cache.bk[L] = torch.cat([cache.bk[L]] + new_bk, dim=0)
+            cache.bk[L][blk] = apply_rope(kn[:, None, :], c, s)[0, 0, :].to(torch.bfloat16)
+        cache.nbk[L] = max(cache.nbk[L], nb_total)
         # --- main attention projections
         qg = self.lin(h, p + ".q_proj").reshape(T, NQH, 2 * HD)
         q, gate = qg[..., :HD], qg[..., HD:].reshape(T, NQH * HD)
@@ -260,8 +321,8 @@ class Model:
         v = self.lin(h, p + ".v_proj").reshape(T, NKVH, HD)
         q = apply_rope(q, cos, sin)
         k = apply_rope(k, cos, sin)
-        cache.K[L] = torch.cat([cache.K[L], bf16r(k)], dim=0)
-        cache.V[L] = torch.cat([cache.V[L], bf16r(v)], dim=0)
+        cache.K[L][p0:p0 + T] = k.to(torch.bfloat16)
+        cache.V[L][p0:p0 + T] = v.to(torch.bfloat16)
         outs = []
         scale = HD ** -0.5
         for t in range(T):
@@ -269,13 +330,25 @@ class Model:
             nb = (pt + 1) // BLK
             parts = []
             if nb > 0:
-                bk = cache.bk[L][:nb]
+                bk = cache.bk[L][:nb].float()
                 sc = torch.relu(iq[t] @ bk.T).sum(dim=0) / math.sqrt(IDX_D)  # (nb,)
                 sel = select_blocks(sc, min(BLOCK_TOPK, nb))
+                if self.save_scores and nb > BLOCK_TOPK:
+                    self.saved_blocks[(L, pt)] = sc.numpy().copy()
+                    self.saved_iq[(L, pt)] = iq[t].numpy().copy()
+                if self.replay is not None and self._dec_ok(pt, cache):
+                    eb = self.replay.block_ids((L + 1) // 4 - 1, pt)
+                    if (eb is None) != (nb <= BLOCK_TOPK):
+                        raise RuntimeError(f"decision file inconsistent at layer {L} pos {pt} (nb {nb})")
+                    if eb is not None:
+                        self.n_block_dec += 1
+                        self._audit("blocks", L, pt, sc, sel.tolist(), eb.tolist())
+                        if self.audit_mode == "replay":
+                            sel = torch.from_numpy(eb).long()
                 parts.append((sel[:, None] * BLK + torch.arange(BLK)[None, :]).flatten())
             parts.append(torch.arange(nb * BLK, pt + 1))
             idx = torch.cat(parts)
-            Kt, Vt = cache.K[L][idx], cache.V[L][idx]  # (n, 2, 256)
+            Kt, Vt = cache.K[L][idx].float(), cache.V[L][idx].float()  # (n, 2, 256)
             o = torch.empty(NQH, HD)
             for hh in range(NQH):
                 kv = hh // (NQH // NKVH)
@@ -287,32 +360,65 @@ class Model:
         return self.lin(o, p + ".o_proj")
 
     # ------------------------------------------------------------------ MoE
-    def moe(self, L, h):
+    def route(self, L, h, p0):
+        """Router for rows h at positions p0.. -> (order (T,8) rank order, topv (T,8) renormalised)."""
         T = h.shape[0]
         p = f"layers.{L}.mlp"
         logits = self.lin(h, p + ".gate")  # (T, 256)
         probs = torch.softmax(logits, dim=-1, dtype=torch.float32)
         order = torch.sort(-probs, dim=-1, stable=True).indices[:, :TOPK]  # ties -> lower expert id
+        if self.save_scores:
+            for t in range(T):
+                self.saved_router[(L, p0 + t)] = probs[t].numpy().copy()
+        if self.replay is not None:
+            for t in range(T):
+                if not self._dec_ok(p0 + t, self._cache):
+                    continue
+                eng = torch.from_numpy(self.replay.expert_ids(L, p0 + t)).long()
+                self.n_router_dec += 1
+                self._audit("router", L, p0 + t, probs[t], order[t].tolist(), eng.tolist())
+                if self.audit_mode == "replay":
+                    order[t] = eng
         topv = torch.gather(probs, 1, order)
         if self.norm_topk:
             topv = topv / topv.sum(dim=-1, keepdim=True)  # norm_topk_prob = True
-        out = torch.zeros(T, H)
-        for e in torch.unique(order).tolist():
-            tok, slot = torch.where(order == e)
+        return order, topv
+
+    def experts(self, L, chunks):
+        """chunks: list of (h (T,2048), order, topv). Returns routed outputs per chunk. Experts in ascending id,
+        each dequantised once for the whole list; per chunk the arithmetic is exactly that of a chunk-major
+        forward (same rows per matmul, same ascending-expert accumulation order per row)."""
+        outs = [torch.zeros(h.shape[0], H) for h, _, _ in chunks]
+        uniq = sorted(set(int(e) for _, order, _ in chunks for e in torch.unique(order).tolist()))
+        for e in uniq:
             gw, uw, dw = self.w.expert(L, e)
-            hs = h[tok]
-            if self.act_bf16:
-                hs = bf16r(hs)
-                y = bf16r(bf16r(F.silu(bf16r(hs @ gw.T)) * bf16r(hs @ uw.T)) @ dw.T)
-            else:
-                y = (F.silu(hs @ gw.T) * (hs @ uw.T)) @ dw.T
-            out.index_add_(0, tok, y * topv[tok, slot, None])
-            self.stats["routed"][(L, e)] = self.stats["routed"].get((L, e), 0) + len(tok)
+            for (h, order, topv), out in zip(chunks, outs):
+                tok, slot = torch.where(order == e)
+                if len(tok) == 0:
+                    continue
+                hs = h[tok]
+                if self.act_bf16:
+                    hs = bf16r(hs)
+                    y = bf16r(bf16r(F.silu(bf16r(hs @ gw.T)) * bf16r(hs @ uw.T)) @ dw.T)
+                else:
+                    y = (F.silu(hs @ gw.T) * (hs @ uw.T)) @ dw.T
+                out.index_add_(0, tok, y * topv[tok, slot, None])
+                self.stats["routed"][(L, e)] = self.stats["routed"].get((L, e), 0) + len(tok)
+            del gw, uw, dw
+            self.w.exp_cache.pop((L, e), None)
+        return outs
+
+    def shared(self, L, h):
+        p = f"layers.{L}.mlp"
         se = p + ".shared_expert"
         sh = self.lin(F.silu(self.lin(h, se + ".gate_proj")) * self.lin(h, se + ".up_proj"), se + ".down_proj")
-        sh = torch.sigmoid(self.lin(h, p + ".shared_expert_gate")) * sh
+        return torch.sigmoid(self.lin(h, p + ".shared_expert_gate")) * sh
+
+    def moe(self, L, h, p0):
+        order, topv = self.route(L, h, p0)
+        out = self.experts(L, [(h, order, topv)])[0]
         self.last_route = (order, topv)
-        return out + sh
+        return out + self.shared(L, h)
 
     # ------------------------------------------------------------------ PLE (layer index 1)
     def ple_ids(self, history, T):
@@ -337,14 +443,16 @@ class Model:
         for t in range(T):
             for j in range(16):
                 r = int(ids[t, j])
-                tab = self.w.ck.lm(f"layers.1.ple.ple_embedding.ngram_embedding.shard_{r // PLE_ROWS_PER_SHARD}.weight")
-                raw[t, j] = tab[r % PLE_ROWS_PER_SHARD].view(torch.uint8)
+                name = f"layers.1.ple.ple_embedding.ngram_embedding.shard_{r // PLE_ROWS_PER_SHARD}.weight"
+                rr = r % PLE_ROWS_PER_SHARD
+                raw[t, j] = self.w.ck.lm_rows(name, rr, rr + 1)[0].view(torch.uint8)
         emb = (raw.view(torch.float8_e4m3fn).float() * self.w.fp8_mul) * self.ple_scale
         return raw, emb.reshape(T, 16 * 128)
 
-    def ple(self, x, cache, T):
+    def ple(self, x, cache, p0):
+        T = x.shape[0]
         p = "layers.1.ple"
-        ids = self.ple_ids(cache.tokens, T)
+        ids = self.ple_ids(cache.tokens[:p0 + T], T)
         _, emb = self.ple_rows(ids)
         key = rms(self.lin(emb, p + ".key_proj"), self.w.f(p + ".norm_key.weight"), H).reshape(T, HC, H)
         value = self.lin(emb, p + ".value_proj")
@@ -361,44 +469,121 @@ class Model:
         return gv + F.silu(conv)
 
     # ------------------------------------------------------------------ layers / model
-    def layer(self, L, x, cache):
+    def attn_half(self, L, x, cache, p0):
         T = x.shape[0]
         if L == PLE_LAYER:
-            x = x + self.ple(x, cache, T)
+            x = x + self.ple(x, cache, p0)
         mixed, inj = self.hc(f"layers.{L}.attn_hyper_connection", x)
-        out = self.qsa(L, mixed, cache) if is_qsa(L) else self.gdn(L, mixed, cache)
-        x = x + (out.unsqueeze(-2) * inj.unsqueeze(-1)).reshape(T, WIDTH)
+        out = self.qsa(L, mixed, cache, p0) if is_qsa(L) else self.gdn(L, mixed, cache)
+        return x + (out.unsqueeze(-2) * inj.unsqueeze(-1)).reshape(T, WIDTH)
+
+    def layer(self, L, x, cache, p0=0):
+        T = x.shape[0]
+        x = self.attn_half(L, x, cache, p0)
         mixed, inj = self.hc(f"layers.{L}.mlp_hyper_connection", x)
-        out = self.moe(L, mixed)
-        x = x + (out.unsqueeze(-2) * inj.unsqueeze(-1)).reshape(T, WIDTH)
-        return x
+        out = self.moe(L, mixed, p0)
+        return x + (out.unsqueeze(-2) * inj.unsqueeze(-1)).reshape(T, WIDTH)
 
     def embed(self, ids):
-        E = self.w.ck.lm("embed_tokens.weight")
-        return E[torch.tensor(ids, dtype=torch.long)].float().repeat(1, HC)
+        rows = [self.w.ck.lm_rows("embed_tokens.weight", int(i), int(i) + 1) for i in ids]
+        return torch.cat(rows).float().repeat(1, HC)
 
-    @torch.no_grad()
-    def forward(self, ids, cache, capture=False):
-        """Process the chunk `ids` (list of ints) appended to `cache`. Returns logits (T, vocab) [, resid (T,40,8192)]."""
-        T = len(ids)
-        cache.tokens.extend(int(i) for i in ids)
-        x = self.embed(ids)
-        res = torch.empty(T, NL, WIDTH) if capture else None
-        for L in range(NL):
-            x = self.layer(L, x, cache)
-            if capture:
-                res[:, L] = x
-        cache.n += T
+    def final_mixed(self, x):
         mixed, _ = self.hc("hyper_connection_mixer", x)
         if self.act_bf16:
             mixed = bf16r(mixed)
-        logits = mixed @ self._lm_head().T
-        return (logits, res) if capture else logits
+        return mixed
 
-    def _lm_head(self):
-        W = self.w.c.get("__lm_head")
-        if W is None:
-            W = self.w.ck.get("lm_head.weight").float()
-            if self.w.cache_f32:
-                self.w.c["__lm_head"] = W
-        return W
+    def lm_head(self, mixed, out=None, slice_rows=16384):
+        """logits (n, vocab) = mixed @ lm_head^T, lm_head streamed in vocabulary slices (FP32 per slice)."""
+        n = mixed.shape[0]
+        if out is None:
+            out = np.empty((n, VOCAB), dtype=np.float32)
+        for v0 in range(0, VOCAB, slice_rows):
+            v1 = min(VOCAB, v0 + slice_rows)
+            W = self.w.ck.rows("lm_head.weight", v0, v1).float()
+            out[:, v0:v1] = (mixed @ W.T).numpy()
+            del W
+        return out
+
+    def forward(self, ids, cache, capture=False):
+        """Chunk-major (decode): process `ids` appended to `cache`, one layer's weights at a time.
+        Returns logits (T, vocab) torch [, resid (T, 40, 8192)]."""
+        with torch.inference_mode():
+            T = len(ids)
+            p0 = cache.n
+            self._cache = cache
+            cache.tokens.extend(int(i) for i in ids)
+            x = self.embed(ids)
+            res = torch.empty(T, NL, WIDTH) if capture else None
+            for L in range(NL):
+                x = self.layer(L, x, cache, p0)
+                self.w.drop()
+                if capture:
+                    res[:, L] = x
+            cache.n += T
+            logits = torch.from_numpy(self.lm_head(self.final_mixed(x)))
+            self.w.drop()
+            return (logits, res) if capture else logits
+
+    def prefill(self, ids, cache, chunk, logit_pos=(), capture_pos=()):
+        """Layer-major prompt processing (ARCHITECTURE_LOCK §8.1): for each layer, every chunk of `chunk` tokens
+        in order (attention/GDN/PLE are sequential), then the MoE of every chunk with each selected expert
+        dequantised once. Residual stream in a disk memmap; residuals captured only at capture_pos and logits
+        computed only at logit_pos (absolute positions). Returns (logits {pos: np row}, resid {pos: (40,8192)})
+        as np.memmap-backed arrays."""
+        with torch.inference_mode():
+            T = len(ids)
+            p0 = cache.n
+            self._cache = cache
+            cache.tokens.extend(int(i) for i in ids)
+            os.makedirs(self.spill_dir, exist_ok=True)
+            tag = f"{os.getpid()}_{p0}"
+            xpath = os.path.join(self.spill_dir, f"x_{tag}.f32")
+            X = np.memmap(xpath, dtype=np.float32, mode="w+", shape=(T, WIDTH))
+            spans = [(s, min(T, s + chunk)) for s in range(0, T, chunk)]
+            for s, e in spans:
+                X[s:e] = self.embed(ids[s:e]).numpy()
+            cap = sorted(p for p in set(capture_pos) if p0 <= p < p0 + T)
+            cidx = {p: i for i, p in enumerate(cap)}
+            R = None
+            if cap:
+                rpath = os.path.join(self.spill_dir, f"r_{tag}.f32")
+                R = np.memmap(rpath, dtype=np.float32, mode="w+", shape=(len(cap), NL, WIDTH))
+            for L in range(NL):
+                xs, ms = [], []
+                for s, e in spans:
+                    x = self.attn_half(L, torch.from_numpy(np.array(X[s:e])), cache, p0 + s)
+                    mixed, inj = self.hc(f"layers.{L}.mlp_hyper_connection", x)
+                    order, topv = self.route(L, mixed, p0 + s)
+                    X[s:e] = x.numpy()
+                    ms.append((mixed, order, topv, inj))
+                    memguard.check()
+                outs = self.experts(L, [(m, o, t) for m, o, t, _ in ms])
+                for (s, e), (mixed, _, _, inj), out in zip(spans, ms, outs):
+                    out = out + self.shared(L, mixed)
+                    x = torch.from_numpy(np.array(X[s:e])) + (out.unsqueeze(-2) * inj.unsqueeze(-1)).reshape(-1, WIDTH)
+                    X[s:e] = x.numpy()
+                    for t in range(s, e):
+                        if p0 + t in cidx:
+                            R[cidx[p0 + t], L] = x[t - s].numpy()
+                del ms, outs
+                self.w.drop()
+            cache.n += T
+            lp = sorted(p for p in set(logit_pos) if p0 <= p < p0 + T)
+            logits = {}
+            if lp:
+                rows = torch.from_numpy(np.stack([np.array(X[p - p0]) for p in lp]))
+                mixed = torch.cat([self.final_mixed(rows[i:i + 64]) for i in range(0, len(lp), 64)])
+                self.w.drop()
+                lpath = os.path.join(self.spill_dir, f"l_{tag}.f32")
+                Lm = np.memmap(lpath, dtype=np.float32, mode="w+", shape=(len(lp), VOCAB))
+                self.lm_head(mixed, out=Lm)
+                logits = {p: Lm[i] for i, p in enumerate(lp)}
+                os.unlink(lpath)  # data stays valid while mapped
+            resid = {p: R[cidx[p]] for p in cap} if cap else {}
+            if cap:
+                os.unlink(rpath)
+            del X
+            os.unlink(xpath)
+            return logits, resid
