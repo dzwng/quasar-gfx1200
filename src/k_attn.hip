@@ -442,6 +442,9 @@ __global__ __launch_bounds__(256) void gather_single_k(const int* __restrict__ s
 __global__ __launch_bounds__(256) void copy_units_k(UnitCopy c) {
   copy_unit(c.src[blockIdx.x], c.dst[blockIdx.x], threadIdx.x);
 }
+__global__ __launch_bounds__(256) void copy_bytes_k(const uint4* __restrict__ src, uint4* __restrict__ dst, size_t n) {
+  for (size_t i = blockIdx.x * size_t(256) + threadIdx.x; i < n; i += size_t(gridDim.x) * 256) dst[i] = src[i];
+}
 __global__ void scatter_ints_k(int* base, IntScatter sc, int n) {
   if (int(threadIdx.x) < n) base[sc.idx[threadIdx.x]] = sc.val[threadIdx.x];
 }
@@ -490,6 +493,9 @@ void gather_single(const int* sel, int pos, const uint8_t* flat, const uint8_t* 
 }
 void copy_units(const UnitCopy& c, int n, hipStream_t s) {
   if (n > 0) copy_units_k<<<n, 256, 0, s>>>(c);
+}
+void copy_bytes(void* dst, const void* src, size_t bytes, hipStream_t s) {
+  if (bytes) copy_bytes_k<<<16, 256, 0, s>>>(static_cast<const uint4*>(src), static_cast<uint4*>(dst), bytes / 16);
 }
 void scatter_ints(int* base, const IntScatter& sc, int n, hipStream_t s) {
   if (n > 0) scatter_ints_k<<<1, 256, 0, s>>>(base, sc, n);

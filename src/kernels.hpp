@@ -11,6 +11,7 @@
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
+#include <stdexcept>
 
 namespace qsr::k {
 
@@ -20,7 +21,7 @@ using bf16 = uint16_t;
 // Y_seg[m][n] = sum_k W_seg[n][k] X[m][k] for every segment (segments share X and K).
 // Order per (row m, output n): lane l owns k = 8l + 256i; 4 FMA chains (fma8_bf16) over i ascending,
 // sum4, wave butterfly. K % 256 == 0.
-constexpr int kMaxSegs = 4;
+constexpr int kMaxSegs = 5;
 struct GemvSeg {
   const bf16* W;  // [N][K]
   float* Y;       // output column 0 of this segment (row stride ldy)
@@ -33,9 +34,15 @@ struct Gemv {
   int K = 0;
   const float* X = nullptr;
   int ldx = 0;
-  void add(const bf16* W, float* Y, int N, int ldy) { seg[nseg++] = GemvSeg{W, Y, N, ldy}; }
+  void add(const bf16* W, float* Y, int N, int ldy) {
+    if (nseg >= kMaxSegs) throw std::runtime_error("Gemv: too many segments");
+    seg[nseg++] = GemvSeg{W, Y, N, ldy};
+  }
 };
 void gemv(const Gemv& g, int M, hipStream_t s);
+// M > 8 uses an LDS-staged 8-row x 32-output tile with the identical per-(row, output) arithmetic. Test/bench
+// switch: set_gemm_tile(false) routes M > 8 through the Phase-2 8-row GEMV tiles instead.
+void set_gemm_tile(bool on);
 
 // ------------------------------------------------------------------ hyper-connections
 // x[m][8192] (optionally) += out[m][i] * inj[m][s] (stream s = i / 2048), written back to x;
@@ -47,8 +54,10 @@ void add_norm(float* x, int ldx, const float* out, int ldo, const float* inj, in
 // HC low-rank mixer: d = dd[m][0..255] (= down(n)), dd[m][256..259] = inject(n) (if inj_out != nullptr).
 // m_s = sigmoid(up_s . silu(d / 4)); mixed[m][i] = (((m0 n0 + m1 n1) + m2 n2) + m3 n3) / 4;
 // inj_out[m][s] = 2 sigmoid(dd[m][256+s] / 4).
+// act (optional, [M][256] scratch): for M > 8, silu(d / 4) is computed once per row into act and the mixer reads
+// it (bit-identical to the per-output recomputation).
 void hc_up_mix(const float* dd, int lddd, const bf16* up, const float* n, int ldn, float* mixed, int ldmix,
-               float* inj_out, int M, hipStream_t s);
+               float* inj_out, int M, hipStream_t s, float* act = nullptr);
 void embed_rows(const bf16* rows /*[M][2048]*/, float* x /*[M][8192]*/, int M, hipStream_t s);
 
 // ------------------------------------------------------------------ Gated DeltaNet
@@ -112,6 +121,11 @@ struct UnitCopy {
   uint8_t* dst[kMaxCopyUnits];
 };
 void copy_units(const UnitCopy& c, int n, hipStream_t s);
+// Byte copy by a kernel (16 blocks x 256 threads, 16-B vectors; dst/src 16-B aligned, bytes % 16 == 0). Used for
+// expert-slot fills from pinned host memory: as fast as hipMemcpyAsync (48.4 vs 46.3 GB/s measured; 16 blocks keep
+// prefill within 2 % of the DMA path, 32 blocks cost 5 %) and, unlike
+// hipMemcpyAsync on ROCm 7.1, it does not leak ~0.3-2.6 KB of host heap per call (docs/phase3_report.md).
+void copy_bytes(void* dst, const void* src, size_t bytes, hipStream_t s);
 // base[idx[i]] = val[i] for i < n (n <= 256 per call); used for the device copy of the hot-slot table.
 struct IntScatter {
   int idx[256];

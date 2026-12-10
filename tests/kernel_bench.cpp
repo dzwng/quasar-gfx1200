@@ -88,13 +88,15 @@ void bench_gemv(const char* name, std::vector<int> Ns, int K, int iters) {
   float* X8 = dalloc<float>(size_t(8) * K);
   fill_f32(X8, size_t(8) * K);
   float* Y8 = dalloc<float>(size_t(8) * Ntot);
-  float* Xb = dalloc<float>(size_t(64) * K);
-  fill_f32(Xb, size_t(64) * K);
-  float* Yb = dalloc<float>(size_t(64) * Ntot);
-  for (int M : {1, 2, 4, 8, 16, 64}) {
+  float* Xb = dalloc<float>(size_t(512) * K);
+  fill_f32(Xb, size_t(512) * K);
+  float* Yb = dalloc<float>(size_t(512) * Ntot);
+  for (int Mv : {1, 2, 4, 8, 16, 64, 512, -64, -512}) {  // negative: Phase-2 8-row tiles for comparison
+    const int M = Mv < 0 ? -Mv : Mv;
+    k::set_gemm_tile(Mv > 0);
     float* X = M > 8 ? Xb : X8;
     float* Y = M > 8 ? Yb : Y8;
-    const double us = time_us(iters, C, [&](int c) {
+    const double us = time_us(M >= 512 ? std::max(3, iters / 10) : iters, C, [&](int c) {
       k::Gemv g;
       g.K = K;
       g.X = X;
@@ -106,8 +108,10 @@ void bench_gemv(const char* name, std::vector<int> Ns, int K, int iters) {
       }
       k::gemv(g, M, S);
     });
-    report(name, M, us, double(wbytes) + double(M) * K * 4);
+    report(std::string(name) + (Mv < 0 ? " [P2 tile]" : ""), M, us, double(wbytes) + double(M) * K * 4);
+    if (M > 8) std::printf("%-34s        %9.2f us/row\n", "", us / M);
   }
+  k::set_gemm_tile(true);
   for (auto& v : W)
     for (auto* p : v) (void)hipFree(p);
   (void)hipFree(X8);

@@ -43,6 +43,10 @@ class ShardSet {
   const float* f32(const std::string& name, std::initializer_list<int64_t> shape) const;
   const int64_t* i64(const std::string& name, std::initializer_list<int64_t> shape) const;
   float f32_scalar(const std::string& name) const { return *f32(name, {}); }
+  // Release the page-cache pages of a tensor's byte range (madvise(DONTNEED) on our mapping +
+  // posix_fadvise(DONTNEED) on the file). Data stays readable (re-faulted from disk on next access).
+  void drop_pages(const TensorInfo& ti) const;
+  void drop_pages(const std::string& name) const { drop_pages(info(name)); }
 
  private:
   struct Map {

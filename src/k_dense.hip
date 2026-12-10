@@ -12,6 +12,8 @@ using namespace dev;
 
 __host__ __device__ inline int cdiv(int a, int b) { return (a + b - 1) / b; }
 
+bool g_gemm_tile_off = false;  // test/bench switch: M > 8 through the 8-row GEMV tiles (Phase-2 path)
+
 // ------------------------------------------------------------------ GEMV
 struct GemvK {
   GemvSeg seg[kMaxSegs];
@@ -75,6 +77,74 @@ __global__ __launch_bounds__(256) void gemv_k(GemvK a) {
 #pragma unroll
     for (int m = 0; m < MT; ++m)
       if (m < mc) sg.Y[size_t(m0 + m) * sg.ldy + n] = t[m];
+  }
+}
+
+// Prefill tile (M > 8): block = 8 waves = 8 token rows x (8 * NT) outputs; wave w owns outputs
+// n0 + w*NT + c (c < NT) for all 8 rows. Per 256-wide K step the block stages X[8 rows][256] in LDS (double
+// buffered, one barrier per step); lane l reads its 8 elements 8l..8l+7 of every row, so each weight dwordx4
+// is used for 8 rows and each X value for NT outputs. Per (row, output) the arithmetic is exactly gemv_k's:
+// lane l owns k = 8l + 256i, fma8_bf16 into 4 chains with i ascending, sum4, wave_sum butterfly ->
+// bit-identical to the M = 1 kernel. grid (cdiv(M, 8), output blocks): consecutive blocks share weights (L2).
+template <int NT>
+__global__ __launch_bounds__(256) void gemm_tile_k(GemvK a) {
+  __shared__ float4 xs[2][8][64];
+  const int w = wave_id(), lane = threadIdx.x & 31;
+  int si = 0;
+#pragma unroll
+  for (int i = 1; i < kMaxSegs; ++i)
+    if (i < a.nseg && int(blockIdx.y) >= a.blk0[i]) si = i;
+  const GemvSeg sg = a.seg[si];
+  const int n0 = (int(blockIdx.y) - a.blk0[si]) * (8 * NT) + w * NT;
+  const int m0 = int(blockIdx.x) * 8;
+  const int mc = min(8, a.M - m0);
+  const int K = a.K, nit = K >> 8;
+  const uint4* wbase = reinterpret_cast<const uint4*>(sg.W) + lane;
+  const size_t wrow = size_t(K) / 8;  // uint4 per weight row
+  int nr[NT];
+#pragma unroll
+  for (int c = 0; c < NT; ++c) nr[c] = min(n0 + c, sg.N - 1);
+  const int lr = threadIdx.x >> 5;  // row this thread stages
+  const float4* xg = reinterpret_cast<const float4*>(a.X + size_t(m0 + min(lr, mc - 1)) * a.ldx) + 2 * lane;
+  float acc[8][NT][4];
+#pragma unroll
+  for (int r = 0; r < 8; ++r)
+#pragma unroll
+    for (int c = 0; c < NT; ++c)
+#pragma unroll
+      for (int j = 0; j < 4; ++j) acc[r][c][j] = 0.f;
+  float4 xa = xg[0], xb = xg[1];
+  for (int it = 0; it < nit; ++it) {
+    const int b = it & 1;
+    xs[b][lr][2 * lane] = xa;
+    xs[b][lr][2 * lane + 1] = xb;
+    uint4 wv[NT];
+#pragma unroll
+    for (int c = 0; c < NT; ++c) wv[c] = wbase[size_t(nr[c]) * wrow + it * 32];
+    __syncthreads();
+    if (it + 1 < nit) {
+      xa = xg[(it + 1) * 64];
+      xb = xg[(it + 1) * 64 + 1];
+    }
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      const float4 x0 = xs[b][r][2 * lane], x1 = xs[b][r][2 * lane + 1];
+#pragma unroll
+      for (int c = 0; c < NT; ++c) fma8_bf16(wv[c], x0, x1, acc[r][c]);
+    }
+  }
+  float t[8 * NT];
+#pragma unroll
+  for (int r = 0; r < 8; ++r)
+#pragma unroll
+    for (int c = 0; c < NT; ++c) t[r * NT + c] = sum4(acc[r][c]);
+  wave_sum_n<8 * NT>(t);
+  if (lane == 0) {
+#pragma unroll
+    for (int q = 0; q < 8 * NT; ++q) {
+      const int r = q / NT, n = n0 + q % NT;
+      if (r < mc && n < sg.N) sg.Y[size_t(m0 + r) * sg.ldy + n] = t[q];
+    }
   }
 }
 
@@ -160,6 +230,50 @@ __global__ __launch_bounds__(256) void hc_up_mix_k(const float* __restrict__ dd,
     }
     if (inj_out && blockIdx.x == 0 && threadIdx.x < kHc)
       inj_out[m * kHc + threadIdx.x] = 2.0f * sigmoidf_(d[kHcLow + threadIdx.x] / float(kHc));
+  }
+}
+
+// M > 8: silu(dd[m][k] / 4) once per row (the per-output mixer above recomputes it for each of the 2048
+// outputs); same expression, so the mixer below is bit-identical to hc_up_mix_k.
+__global__ __launch_bounds__(256) void hc_act_k(const float* __restrict__ dd, int lddd, float* __restrict__ A) {
+  const int m = blockIdx.x, k = threadIdx.x;
+  A[size_t(m) * kHcLow + k] = siluf_(dd[size_t(m) * lddd + k] / 4.0f);
+}
+template <int MT>
+__global__ __launch_bounds__(256) void hc_up_mix_pre_k(const float* __restrict__ dd, int lddd,
+                                                       const float* __restrict__ A, const uint16_t* __restrict__ up,
+                                                       const float* __restrict__ n, int ldn, float* __restrict__ mixed,
+                                                       int ldmix, float* __restrict__ inj_out, int M) {
+  const int w = wave_id(), lane = threadIdx.x & 31;
+  const int i = blockIdx.x * 8 + w;
+  uint4 wv[kHc];
+#pragma unroll
+  for (int s = 0; s < kHc; ++s)
+    wv[s] = *reinterpret_cast<const uint4*>(up + size_t(s * kHidden + i) * kHcLow + 8 * lane);
+  const int m0 = blockIdx.y * MT;
+  for (int mm = 0; mm < MT; ++mm) {
+    const int m = m0 + mm;
+    if (m >= M) break;
+    const float4 a0 = *reinterpret_cast<const float4*>(A + size_t(m) * kHcLow + 8 * lane);
+    const float4 a1 = *reinterpret_cast<const float4*>(A + size_t(m) * kHcLow + 8 * lane + 4);
+    float t[kHc];
+#pragma unroll
+    for (int s = 0; s < kHc; ++s) {
+      float acc[4] = {0.f, 0.f, 0.f, 0.f};
+      fma8_bf16(wv[s], a0, a1, acc);
+      t[s] = sum4(acc);
+    }
+    wave_sum_n<kHc>(t);
+    if (lane == 0) {
+      const float* nr = n + size_t(m) * ldn;
+      float s = sigmoidf_(t[0]) * nr[i];
+      s = s + sigmoidf_(t[1]) * nr[kHidden + i];
+      s = s + sigmoidf_(t[2]) * nr[2 * kHidden + i];
+      s = s + sigmoidf_(t[3]) * nr[3 * kHidden + i];
+      mixed[size_t(m) * ldmix + i] = s / float(kHc);
+    }
+    if (inj_out && blockIdx.x == 0 && threadIdx.x < kHc)
+      inj_out[m * kHc + threadIdx.x] = 2.0f * sigmoidf_(dd[size_t(m) * lddd + kHcLow + threadIdx.x] / float(kHc));
   }
 }
 
@@ -316,8 +430,19 @@ void gemv(const Gemv& g, int M, hipStream_t s) {
   if (M == 1) gemv_k<1, 4><<<dim3(blk, 1), 256, 0, s>>>(a);
   else if (M == 2) gemv_k<2, 4><<<dim3(blk, 1), 256, 0, s>>>(a);
   else if (M <= 4) gemv_k<4, 2><<<dim3(blk, 1), 256, 0, s>>>(a);
-  else gemv_k<8, 2><<<dim3(blk, cdiv(M, 8)), 256, 0, s>>>(a);  // M <= 8, and prefill chunks in 8-row tiles
+  else if (M <= 8 || g_gemm_tile_off) gemv_k<8, 2><<<dim3(blk, cdiv(M, 8)), 256, 0, s>>>(a);  // verify rows
+  else {  // prefill: LDS-staged 8-row x 32-output tiles (same per-row arithmetic)
+    constexpr int NT = 4;
+    int tb = 0;
+    for (int i = 0; i < g.nseg; ++i) {
+      a.blk0[i] = tb;
+      tb += cdiv(g.seg[i].N, 8 * NT);
+    }
+    for (int i = g.nseg; i <= kMaxSegs; ++i) a.blk0[i] = tb;
+    gemm_tile_k<NT><<<dim3(cdiv(M, 8), tb), 256, 0, s>>>(a);
+  }
 }
+void set_gemm_tile(bool on) { g_gemm_tile_off = !on; }
 
 void add_norm(float* x, int ldx, const float* out, int ldo, const float* inj, int ldinj, const bf16* w, float* n,
               int ldn, int groups, bool zc, int M, hipStream_t s) {
@@ -325,8 +450,14 @@ void add_norm(float* x, int ldx, const float* out, int ldo, const float* inj, in
   add_norm_k<<<dim3(groups, M), 256, 0, s>>>(x, ldx, out, ldo, inj, ldinj, w, n, ldn, zc ? 1 : 0);
 }
 void hc_up_mix(const float* dd, int lddd, const bf16* up, const float* n, int ldn, float* mixed, int ldmix,
-               float* inj_out, int M, hipStream_t s) {
+               float* inj_out, int M, hipStream_t s, float* act) {
   if (M <= 0) return;
+  if (M > 8 && act) {
+    hc_act_k<<<M, kHcLow, 0, s>>>(dd, lddd, act);
+    hc_up_mix_pre_k<16><<<dim3(kHidden / 8, cdiv(M, 16)), 256, 0, s>>>(dd, lddd, act, up, n, ldn, mixed, ldmix,
+                                                                         inj_out, M);
+    return;
+  }
   if (M == 1) hc_up_mix_k<1><<<dim3(kHidden / 8, 1), 256, 0, s>>>(dd, lddd, up, n, ldn, mixed, ldmix, inj_out, M);
   else hc_up_mix_k<8><<<dim3(kHidden / 8, cdiv(M, 8)), 256, 0, s>>>(dd, lddd, up, n, ldn, mixed, ldmix, inj_out, M);
 }

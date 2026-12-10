@@ -19,4 +19,35 @@ if [ -n "${TEMP:-}" ] && [ "$TEMP" -ge "$MAX_TEMP" ]; then
 fi
 
 echo "[SAFE_RUN] GPU0(gfx1200) max temp=${TEMP:-unknown}C | timeout=${TIMEOUT_SEC}s | cmd=$*"
-exec timeout --kill-after=5s "${TIMEOUT_SEC}s" "$@"
+# Thermal governor (lossless): pause the workload with SIGSTOP when the hottest GPU0 sensor
+# reaches SAFE_PAUSE_TEMP (default 90 C), resume with SIGCONT once it is back at or below
+# SAFE_RESUME_TEMP (default 78 C). Pausing changes no numerics, only wall-clock time.
+PAUSE_TEMP="${SAFE_PAUSE_TEMP:-90}"
+RESUME_TEMP="${SAFE_RESUME_TEMP:-78}"
+read_temp() {
+  rocm-smi -d 0 --showtemp --json 2>/dev/null \
+    | jq -r '[.. | objects | to_entries[] | select(.key | test("Temperature.*\\(C\\)")) | (.value | tonumber?)] | max // 0' \
+    | cut -d. -f1 || echo 0
+}
+timeout --kill-after=5s "${TIMEOUT_SEC}s" "$@" &
+TPID=$!
+(
+  paused=0
+  while kill -0 "$TPID" 2>/dev/null; do
+    t=$(read_temp); t=${t:-0}
+    if [ "$paused" -eq 0 ] && [ "$t" -ge "$PAUSE_TEMP" ]; then
+      pkill -STOP -P "$TPID" 2>/dev/null || true; paused=1
+      echo "[SAFE_RUN] thermal pause at ${t}C" >&2
+    elif [ "$paused" -eq 1 ] && [ "$t" -le "$RESUME_TEMP" ]; then
+      pkill -CONT -P "$TPID" 2>/dev/null || true; paused=0
+      echo "[SAFE_RUN] thermal resume at ${t}C" >&2
+    fi
+    sleep 5
+  done
+) &
+GPID=$!
+trap 'pkill -CONT -P "$TPID" 2>/dev/null; kill "$TPID" 2>/dev/null; kill "$GPID" 2>/dev/null' INT TERM
+set +e
+wait "$TPID"; RC=$?
+kill "$GPID" 2>/dev/null; wait "$GPID" 2>/dev/null
+exit "$RC"

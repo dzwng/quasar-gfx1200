@@ -195,6 +195,15 @@ const TensorInfo& ShardSet::info(const std::string& name) const {
   return it->second;
 }
 
+void ShardSet::drop_pages(const TensorInfo& ti) const {
+  const Map& m = maps_[size_t(ti.shard)];
+  const size_t pg = 4096;
+  const size_t a = ti.offset / pg * pg, b = std::min(m.size, (ti.offset + ti.nbytes + pg - 1) / pg * pg);
+  if (b <= a) return;
+  (void)::madvise(const_cast<uint8_t*>(m.base) + a, b - a, MADV_DONTNEED);
+  (void)::posix_fadvise(m.fd, off_t(a), off_t(b - a), POSIX_FADV_DONTNEED);
+}
+
 size_t ShardSet::total_bytes() const {
   size_t s = 0;
   for (auto& kv : t_) s += kv.second.nbytes;

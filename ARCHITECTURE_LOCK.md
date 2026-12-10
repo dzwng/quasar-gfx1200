@@ -200,3 +200,20 @@ On the 2,224-token case 3 of 90,690 replayed decisions exceed the 1e-3 rule of �
 (a) router decision: the reference flips the same decision against itself when only its chunk size changes;
 (b) block-set decision: the reference, given the engine's BF16 block-key bytes, reproduces the engine's selection exactly (`ref/keycheck.py`).
 A disagreement explained by neither is a bug. Phase 2: all 3 explained (1 by (a); 2 by (b), where (b) holds for 41/41 block-set disagreements). Measured reference self-noise at 2.2K context: router gap moves up to 2.5e-3, block-score gap up to 5.6e-3.
+
+## 9. Phase 3 amendments (measured; supersede earlier estimates where they conflict)
+
+1. An extra HIP stream costs 2.0 MiB on this stack, not ~146 MiB.
+2. Expert slot cache: 5,396 slots / 8.89 GiB up to 256K ctx, 5,017 / 8.27 GiB at `--max-ctx 1048576`, with 800 MiB
+   reserved for DFlash2. Slot count is the only thing that shrinks with max-ctx; VRAM stays flat (~14.84–14.92 GiB).
+3. Workspace is ~0.38 GiB, not ~0.65 GiB.
+4. PLE reads are NOT always ready before layer 1 in steady decode: 0.15–0.24 ms/token host wait (rows depend on the
+   token just sampled). Bytes are unaffected.
+5. Warm KV tier cap = min(6 GiB, MemAvailable − arena − 2 GiB − 256 MiB), evaluated at start-up.
+6. Plain decode with all experts resident is 23.6 ms/token (42.3 tok/s); with real misses ~37 tok/s at 4K–64K and
+   35.6 at 256K. The §6 bandwidth model was optimistic. >= 60 tok/s can only come from speculation (Phase 4).
+7. ROCm 7.1 rule: `hipMemcpyAsync` (+ events) leaks 0.3–2.6 KB of host heap per call. Bulk/expert copies go through
+   the `copy_bytes` kernel. No new per-token `hipMemcpyAsync` calls may be added; remaining ones (~45/token) are to
+   be removed before the server phase.
+8. Thermal rule: `scripts/safe_run.sh` pauses the workload (SIGSTOP) at >= 90 C on the hottest GPU0 sensor and resumes
+   at <= 78 C. Pausing is numerically inert. Long runs must go through `safe_run.sh`.

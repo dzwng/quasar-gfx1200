@@ -122,7 +122,7 @@ void test_gemv() {
       W.push_back(dB(Wh.back()));
       Nt += n;
     }
-    const int Mmax = 64;
+    const int Mmax = 200;  // prefill tile path (M > 8) incl. partial 8-row tiles: 100, 137, 200
     auto Xh = randf(size_t(Mmax) * c.K);
     float* X = dF(Xh);
     float* Y = dalloc<float>(size_t(Mmax) * Nt);
@@ -145,11 +145,23 @@ void test_gemv() {
       single[m] = host(Y1, Nt);
     }
     bool ok = true;
-    for (int M : kMs) {
+    for (int M : {2, 3, 4, 5, 7, 8, 9, 16, 64, 100, 137, 200}) {
       run(X, Y, M);
       auto y = host(Y, size_t(M) * Nt);
       for (int m = 0; m < M; ++m) ok &= same_rows(y, size_t(m) * Nt, single[m], 0, Nt);
     }
+    // Phase-3 prefill tile vs the Phase-2 8-row GEMV tiles (both must equal single rows; checked directly too)
+    bool ok_p2 = true;
+    {
+      run(X, Y, Mmax);
+      auto yt = host(Y, size_t(Mmax) * Nt);
+      k::set_gemm_tile(false);
+      run(X, Y, Mmax);
+      auto yp = host(Y, size_t(Mmax) * Nt);
+      k::set_gemm_tile(true);
+      ok_p2 = same(yt, yp);
+    }
+    check(std::string("gemv ") + c.name + ": prefill tile (M=200) == Phase-2 8-row tiles", ok_p2);
     // FP64 cross-check of row 0 (first 64 outputs of each segment)
     double worst = 0;
     int col = 0;
@@ -167,7 +179,7 @@ void test_gemv() {
     }
     char d[96];
     std::snprintf(d, sizeof d, "fp64 rel err %.2e", worst);
-    check(std::string("gemv ") + c.name + ": M rows == single row (M=2..64)", ok, d);
+    check(std::string("gemv ") + c.name + ": M rows == single row (M=2..9, 16, 64, 100, 137, 200)", ok, d);
     check(std::string("gemv ") + c.name + ": FP64 cross-check", worst < 1e-5, d);
     for (auto* w : W) (void)hipFree(w);
     (void)hipFree(X);
@@ -178,14 +190,15 @@ void test_gemv() {
 
 // ------------------------------------------------------------------ HC: add_norm, hc_up_mix, embed_rows
 void test_hc() {
-  const int Mmax = 64;
+  const int Mmax = 100;
   auto xh = randf(size_t(Mmax) * kWidth), oh = randf(size_t(Mmax) * kHidden), ih = randf(size_t(Mmax) * kHc);
   auto nw = randbf(kWidth, 0.2f), up = randbf(size_t(kWidth) * kHcLow);
   auto ddh = randf(size_t(Mmax) * 264);
   bf16 *dnw = dB(nw), *dup = dB(up);
   float *x = dalloc<float>(size_t(Mmax) * kWidth), *o = dF(oh), *inj = dF(ih), *n = dalloc<float>(size_t(Mmax) * kWidth);
   float *dd = dF(ddh), *mixed = dalloc<float>(size_t(Mmax) * kHidden), *io = dalloc<float>(size_t(Mmax) * kHc);
-  bool ok_n = true, ok_x = true, ok_u = true, ok_i = true;
+  float* act = dalloc<float>(size_t(Mmax) * kHcLow);
+  bool ok_n = true, ok_x = true, ok_u = true, ok_i = true, ok_ua = true, ok_ia = true;
   std::vector<float> sx(size_t(Mmax) * kWidth), sn(sx.size()), sm(size_t(Mmax) * kHidden), si(size_t(Mmax) * kHc);
   for (int m = 0; m < Mmax; ++m) {
     upload(x, xh);
@@ -200,7 +213,7 @@ void test_hc() {
     std::copy(c.begin(), c.end(), sm.begin() + size_t(m) * kHidden);
     std::copy(d.begin(), d.end(), si.begin() + size_t(m) * kHc);
   }
-  for (int M : kMs) {
+  for (int M : {2, 3, 4, 5, 7, 8, 16, 64, 100}) {
     upload(x, xh);
     k::add_norm(x, kWidth, o, kHidden, inj, kHc, dnw, n, kWidth, kHc, true, M, S);
     k::hc_up_mix(dd, 264, dup, n, kWidth, mixed, kHidden, io, M, S);
@@ -208,11 +221,17 @@ void test_hc() {
     ok_n &= same_rows(host(n, size_t(M) * kWidth), 0, sn, 0, size_t(M) * kWidth);
     ok_u &= same_rows(host(mixed, size_t(M) * kHidden), 0, sm, 0, size_t(M) * kHidden);
     ok_i &= same_rows(host(io, size_t(M) * kHc), 0, si, 0, size_t(M) * kHc);
+    // Phase-3 prefill path: silu(d/4) precomputed once per row (act scratch), M > 8
+    k::hc_up_mix(dd, 264, dup, n, kWidth, mixed, kHidden, io, M, S, act);
+    ok_ua &= same_rows(host(mixed, size_t(M) * kHidden), 0, sm, 0, size_t(M) * kHidden);
+    ok_ia &= same_rows(host(io, size_t(M) * kHc), 0, si, 0, size_t(M) * kHc);
   }
   check("add_norm (x += out*inj, grouped RMSNorm): residual M == single", ok_x);
   check("add_norm: normalised rows M == single", ok_n);
   check("hc_up_mix: mixed M == single", ok_u);
   check("hc_up_mix: inject M == single", ok_i);
+  check("hc_up_mix prefill path (precomputed silu(d/4), M=16/64/100): mixed M == single", ok_ua);
+  check("hc_up_mix prefill path: inject M == single", ok_ia);
   // embed_rows
   auto eh = randbf(size_t(8) * kHidden, 0.5f);
   bf16* e = dB(eh);
@@ -224,7 +243,7 @@ void test_hc() {
       for (int i = 0; i < kHidden; ++i) ok_e &= xx[size_t(m) * kWidth + s * kHidden + i] == bf2f(eh[size_t(m) * kHidden + i]);
   check("embed_rows: exact BF16 copy into 4 streams", ok_e);
   for (void* p : {(void*)dnw, (void*)dup, (void*)x, (void*)o, (void*)inj, (void*)n, (void*)dd, (void*)mixed, (void*)io,
-                  (void*)e})
+                  (void*)e, (void*)act})
     (void)hipFree(p);
 }
 
@@ -639,8 +658,10 @@ void test_ple() {
 }
 
 // ------------------------------------------------------------------ KvStore paged vs contiguous
-void test_kv(const std::string& cold_dir) {
+void test_kv(const std::string& cold_dir, bool warm_direct) {
+  const std::string tag = warm_direct ? "kv[warm-direct]: " : "kv[tier-1 fill, Phase 2]: ";
   KvConfig pc, cc;
+  pc.warm_direct = warm_direct;
   pc.paged = true;
   pc.max_ctx = 4096;
   pc.hot_units = 24;   // 10 layers share 24 hot slots: constant eviction
@@ -752,18 +773,19 @@ void test_kv(const std::string& cold_dir) {
   char d[400];
   std::snprintf(d, sizeof d,
                 "%d tokens, %d gathers; hot hits %llu misses %llu evictions %llu, warm fetches %llu evictions %llu, "
-                "cold writes %llu fetches %llu (%s)",
+                "cold writes %llu fetches %llu, warm-direct units %llu (%s)",
                 total, gathers, (unsigned long long)c.hot_hits, (unsigned long long)c.hot_misses,
                 (unsigned long long)c.hot_evictions, (unsigned long long)c.warm_fetches,
                 (unsigned long long)c.warm_evictions, (unsigned long long)c.cold_writes,
-                (unsigned long long)c.cold_fetches, P.cold_backend());
-  check("kv: paged (tiny tiers) staging == contiguous staging", ok_stage, d);
-  check("kv: staging bytes == written blocks (after rollbacks)", ok_truth);
-  check("kv: indexer key arrays paged == contiguous == written", ok_bk);
-  check("kv: committed units read back exactly (paged)", ok_unit);
-  check("kv: device single-row gather (contiguous)", ok_dev);
-  check("kv: tiny tiers exercised hot eviction, warm eviction and cold reads",
-        c.hot_evictions > 0 && c.warm_evictions > 0 && c.cold_fetches > 0 && c.cold_writes > 0);
+                (unsigned long long)c.cold_fetches, (unsigned long long)c.warm_direct, P.cold_backend());
+  check(tag + "paged (tiny tiers) staging == contiguous staging", ok_stage, d);
+  check(tag + "staging bytes == written blocks (after rollbacks)", ok_truth);
+  check(tag + "indexer key arrays paged == contiguous == written", ok_bk);
+  check(tag + "committed units read back exactly (paged)", ok_unit);
+  check(tag + "device single-row gather (contiguous)", ok_dev);
+  check(tag + "tiny tiers exercised hot eviction, warm eviction and cold reads",
+        c.hot_evictions > 0 && c.warm_evictions > 0 && c.cold_fetches > 0 && c.cold_writes > 0 &&
+            (c.warm_direct > 0) == warm_direct);
 }
 
 }  // namespace
@@ -783,7 +805,8 @@ int main(int argc, char** argv) {
   test_qsa();
   test_moe();
   test_ple();
-  test_kv(cold_dir);
+  test_kv(cold_dir, true);
+  test_kv(cold_dir, false);
   std::printf("kernel_tests: %d passed, %d failed -> %s\n", n_pass, n_fail, n_fail ? "FAIL" : "PASS");
   return n_fail ? 1 : 0;
 }

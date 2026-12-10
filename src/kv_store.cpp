@@ -67,7 +67,8 @@ KvStore::KvStore(const KvConfig& c, DeviceArena& arena, hipStream_t s) : c_(c), 
   // Host budget (ARCHITECTURE_LOCK §8 item 4): the warm pool cap plus the engine's other pinned buffers
   // (<= 256 MiB reserve) must fit in MemAvailable at start minus 2 GiB; refuse to start rather than overcommit.
   const long long avail = mem_available_bytes();
-  const long long budget = avail > 0 ? avail - (2ll << 30) - (256ll << 20) : (1ll << 30);
+  long long budget = avail > 0 ? avail - (2ll << 30) - (256ll << 20) : (1ll << 30);
+  if (c_.host_budget_bytes >= 0) budget = std::min<long long>(budget, c_.host_budget_bytes);
   if (c_.warm_units > 0) {
     warm_cap_ = c_.warm_units;
     if (warm_cap_ * kUnitBytes > budget)
@@ -75,7 +76,9 @@ KvStore::KvStore(const KvConfig& c, DeviceArena& arena, hipStream_t s) : c_(c), 
            std::to_string(avail >> 20) + " MiB - 2 GiB reserve - 256 MiB engine pinned buffers); refusing to start");
   } else {
     long long cap = std::min<long long>(6ll << 30, budget);
-    if (cap < (64ll << 20)) fail("host MemAvailable too low for the warm KV pool (need >= 2.3 GiB free); refusing to start");
+    if (cap < (64ll << 20))
+      fail("host memory too low for the warm KV pool after the pinned expert arena (budget " +
+           std::to_string(budget >> 20) + " MiB, need >= 64 MiB); refusing to start");
     warm_cap_ = cap / kUnitBytes;
   }
   warm_chunk_units_ = std::min<int64_t>(warm_cap_, 8192);  // 64 MiB pinned chunks
@@ -135,7 +138,9 @@ int KvStore::warm_place(int64_t kk) {
   } else if (warm_alloc_ < warm_cap_) {
     const int64_t n = std::min<int64_t>(warm_chunk_units_, warm_cap_ - warm_alloc_);
     uint8_t* p = nullptr;
-    HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&p), size_t(warm_chunk_units_) * kUnitBytes, hipHostMallocDefault));
+    // warm_direct: GPU kernels read these blocks over PCIe -> fine-grained (coherent, never stale in GPU caches)
+    HIP_CHECK(hipHostMalloc(reinterpret_cast<void**>(&p), size_t(warm_chunk_units_) * kUnitBytes,
+                            c_.warm_direct ? hipHostMallocCoherent : hipHostMallocDefault));
     warm_chunks_.push_back(p);
     for (int64_t i = warm_alloc_ + n - 1; i > warm_alloc_; --i) warm_free_.push_back(int(i));
     slot = int(warm_alloc_);
@@ -229,6 +234,13 @@ void KvStore::commit(int n) {
     hot_pinned_ = 0;
     k::UnitCopy uc;
     int nc = 0;
+    k::UnitCopy uw;  // warm writes (warm_direct)
+    int nw = 0;
+    auto flush_w = [&]() {
+      k::copy_units(uw, nw, s_);
+      nw = 0;
+      async_pending_ = true;
+    };
     for (int b = b0; b < b1; ++b) {
       if (hot_pinned_ >= hot_units_) {
         k::copy_units(uc, nc, s_);
@@ -239,8 +251,15 @@ void KvStore::commit(int n) {
       }
       const int64_t kk = key(qi, b);
       // tier 2: every completed block
+      if (c_.warm_direct && nw && warm_free_.empty() && warm_alloc_ >= warm_cap_) flush_w();  // eviction syncs
       const int ws = warm_place(kk);
-      HIP_CHECK(hipMemcpyAsync(warm_ptr(ws), fr_unit(qi, b), kUnitBytes, hipMemcpyDeviceToHost, s_));
+      if (c_.warm_direct) {  // batched copy kernel into the coherent warm pool (no per-block hipMemcpyAsync)
+        uw.src[nw] = fr_unit(qi, b);
+        uw.dst[nw] = warm_ptr(ws);
+        if (++nw == k::kMaxCopyUnits) flush_w();
+      } else {
+        HIP_CHECK(hipMemcpyAsync(warm_ptr(ws), fr_unit(qi, b), kUnitBytes, hipMemcpyDeviceToHost, s_));
+      }
       async_pending_ = true;
       persisted_[size_t(kk)] = 0;
       ++cnt_.warm_writes;
@@ -266,6 +285,7 @@ void KvStore::commit(int n) {
     }
     k::copy_units(uc, nc, s_);
     cnt_.bytes_d2d += size_t(nc) * kUnitBytes;
+    if (nw) flush_w();
   }
 }
 
@@ -310,16 +330,13 @@ void KvStore::gather(int qi, const int* blocks, int n) {
         hot_lru_.touch(hs);
       } else {
         ++cnt_.hot_misses;
-        if (hot_pinned_ >= hot_units_) flush();
-        hs = hot_alloc();
         int ws = warm_of_[size_t(kk)];
-        if (ws >= 0) {
-          warm_lru_.touch(ws);
-          ++cnt_.warm_fetches;
-        } else {
+        if (ws < 0) {
           // tier 3 -> tier 2, batched: this block and the next cold-only blocks of this gather (up to a quarter
           // of the warm pool, so none of them can be evicted before it is consumed below) in one io_uring
-          // submission after one stream sync.
+          // submission after one stream sync. Copies already batched may read warm slots that warm_place can
+          // recycle: launch them first; the sync below orders them before the io_uring writes.
+          if (nc) flush();
           if (!persisted_[size_t(kk)] || !cold_) fail("KV block missing from every tier (bug)");
           const int lim = int(std::max<int64_t>(1, std::min<int64_t>(64, warm_cap_ / 4)));
           std::vector<int64_t> keys;
@@ -340,7 +357,24 @@ void KvStore::gather(int qi, const int* blocks, int n) {
           cnt_.cold_fetches += ops.size();
           cnt_.bytes_cold_read += ops.size() * kUnitBytes;
           ws = warm_of_[size_t(kk)];
+        } else {
+          warm_lru_.touch(ws);
         }
+        if (c_.warm_direct) {
+          // Phase 3: the copy kernel reads the tier-2 block straight from pinned (fine-grained) host memory into
+          // the staging buffer — batched with the other units instead of one 8 KiB hipMemcpyAsync per miss.
+          // Tier 1 is a pure cache; it keeps the blocks placed there at commit.
+          ++cnt_.warm_direct;
+          cnt_.bytes_h2d += kUnitBytes;
+          async_pending_ = true;  // a launched copy reads warm memory (ordered before any io_uring overwrite)
+          uc.src[nc] = warm_ptr(ws);
+          uc.dst[nc] = stage_ + size_t(i) * kUnitBytes;
+          if (++nc == k::kMaxCopyUnits) flush();
+          continue;
+        }
+        if (hot_pinned_ >= hot_units_) flush();
+        hs = hot_alloc();
+        ++cnt_.warm_fetches;
         HIP_CHECK(hipMemcpyAsync(hot_ptr(hs), warm_ptr(ws), kUnitBytes, hipMemcpyHostToDevice, s_));
         async_pending_ = true;
         cnt_.bytes_h2d += kUnitBytes;

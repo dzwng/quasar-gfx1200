@@ -21,3 +21,12 @@
 - Decision audit: short prompts PASS; long case 3/90,690 above the 1e-3 rule (max 1.73e-3) -> FAIL by number, all 3 explained by provenance (§8.2).
 - Perf (info): decode 42.3 tok/s short (experts resident), 35.4 tok/s @ 8.3K paged; prefill ~235 tok/s; M=1 GEMV 294–318 GB/s; VRAM 12.7 GiB (13.3 at max-ctx 1M). Weak: M=64 kernels 33–52 GB/s, expert upload dominates prefill.
 - Report: `docs/phase2_report.md`.
+
+## Phase 3 — Expert arena + VRAM slot cache, async misses, profile, PLE prefetch, prefill speed-up — DONE
+- Pinned host arena of all 10,240 expert records (16.877 GiB, 40 per-layer `hipHostMalloc` chunks, O_DIRECT fill 2.8–3.3 s); load 9.6–9.8 s.
+- VRAM slot cache auto-sized last (5,396 slots / 8.89 GiB; 5,017 at 1M ctx; 800 MiB kept for DFlash2), LRU default (LFU measured worse for decode), async misses on one copy stream, next-layer prefetch for prefill only, hot-expert profile (`--expert-profile`).
+- Gate 1 bit-identity vs Phase 2: 40/40 IDENTICAL (every position, 8 cache configs, 2 prompts incl. 2,600 tokens). Kernel tests 56/56.
+- Prefill 406 tok/s @2.6K (P2 238), 392 @8.3K (P2 229), 372 @64K, 263 @256K; decode all-resident 42.3 tok/s (= P2), real misses 37.4 / 37.1 / 35.6 tok/s @4K/64K/256K; VRAM flat 14.84 GiB.
+- Found + fixed a ROCm 7.1 host-heap leak in `hipMemcpyAsync`/events (expert fills are kernel copies now).
+- Gate 2 (`run_all_gates.sh`): all 6 scripts green; replay/audit/gen logs byte-identical to Phase 2; the §8.2 long-case audit item (3/90,690 ≥ 1e-3) is unchanged.
+- Report: `docs/phase3_report.md`.

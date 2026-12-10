@@ -36,6 +36,12 @@ class PleReader {
   PleReader& operator=(const PleReader&) = delete;
   // rows[n] global row ids -> dst[n * 128]
   void read_rows(const int64_t* rows, int n, uint8_t* dst);
+  // Asynchronous form (PLE prefetch before layer 0): submit() queues the reads (io_uring: as many as the
+  // ring holds are in flight at once; the pread fallback reads synchronously here); wait() completes all of
+  // them. rows/dst must stay valid until wait() returns. One request at a time.
+  void submit(const int64_t* rows, int n, uint8_t* dst);
+  void wait();
+  bool pending() const { return pend_n_ > 0; }
   Backend backend() const { return backend_; }
   const char* backend_name() const { return backend_ == Backend::IoUring ? "io_uring" : "pread"; }
   const std::string& note() const { return note_; }
@@ -61,6 +67,12 @@ class PleReader {
   unsigned entries_ = 0;
   bool setup_uring(std::string& why);
   void read_uring(const int64_t* rows, int n, uint8_t* dst);
+  // async state
+  const int64_t* pend_rows_ = nullptr;
+  uint8_t* pend_dst_ = nullptr;
+  int pend_n_ = 0, pend_sub_ = 0, pend_done_ = 0;
+  unsigned queue_more();  // queue pending reads while <= ring size are in flight (no syscall)
+  void enter(unsigned min_complete);  // io_uring_enter (submit queued SQEs, optionally wait) + reap
   void read_pread(const int64_t* rows, int n, uint8_t* dst);
 };
 

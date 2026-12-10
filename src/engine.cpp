@@ -17,9 +17,22 @@ constexpr size_t kUploadBytes = 512 << 10;
 }  // namespace
 
 // ============================================================ construction / load
+const char* time_cat_name(int c) {
+  static const char* n[T_NCAT] = {"embed",   "hc",     "gdn",      "qsa",     "router",  "shared", "moe_sync",
+                                  "exp_hit", "dma_wait", "exp_miss", "combine", "ple",    "lm_head"};
+  return c >= 0 && c < T_NCAT ? n[c] : "?";
+}
+
+double device_used_gib() {
+  size_t fr = 0, tot = 0;
+  HIP_CHECK(hipMemGetInfo(&fr, &tot));
+  return gib(tot - fr);
+}
+
 Engine::Engine(const EngineConfig& cfg) : cfg_(cfg) {
-  if (cfg_.expert_slots < kExperts + kTopK) fail("--expert-slots must be >= 264 (a prefill layer can route 256)");
+  if (cfg_.expert_slots > 0 && cfg_.expert_slots < 16) fail("--expert-slots must be >= 16 (or auto)");
   if (cfg_.max_rows < 1 || cfg_.max_rows > 1000) fail("--prefill-chunk must be in [1, 1000]");
+  if (cfg_.miss_group < 1) cfg_.miss_group = 1;
   if (cfg_.kv.frontier_tokens < cfg_.max_rows + 16) {
     int f = 64;
     while (f < cfg_.max_rows + 16) f *= 2;
@@ -35,24 +48,89 @@ Engine::Engine(const EngineConfig& cfg) : cfg_(cfg) {
   ple_ = std::make_unique<PleReader>(*st_files_, cfg_.ple_uring ? PleReader::Backend::IoUring
                                                                  : PleReader::Backend::Pread);
   ple_scale_ = hash_->weight_scale;
+  // ---- host budget (ARCHITECTURE_LOCK §8 item 4): arena + warm KV cap + engine pinned buffers + reserve
+  //      must fit MemAvailable at start; the warm cap shrinks to whatever is left, never below 64 MiB.
+  const long long avail0 = mem_available_bytes();
+  const long long reserve = (long long)(cfg_.host_reserve_mib * 1048576.0), engine_pinned = 256ll << 20,
+                  min_warm = 64ll << 20;
+  {
+    const double ta = now_s();
+    harena_ = std::make_unique<HostArena>(*st_files_, cfg_.arena, reserve + engine_pinned + min_warm);
+    st_.arena_s = now_s() - ta;
+  }
+  if (avail0 > 0) {
+    const long long left = avail0 - (long long)HostArena::bytes() - reserve - engine_pinned;
+    cfg_.kv.host_budget_bytes = std::max<long long>(0, left);
+  }
   load();
   kv_ = std::make_unique<KvStore>(cfg_.kv, arena_, s_);
+  HIP_CHECK(hipDeviceSynchronize());
+  init_cache();
   HIP_CHECK(hipDeviceSynchronize());
   st_.load_s = now_s() - t0;
 }
 
+void Engine::init_cache() {
+  const double t0 = now_s();
+  size_t f0 = 0, f1 = 0, tot = 0;
+  HIP_CHECK(hipMemGetInfo(&f0, &tot));
+  // the one extra stream; first use before measuring so lazily created resources are counted
+  HIP_CHECK(hipStreamCreateWithFlags(&cp_, hipStreamNonBlocking));
+  HIP_CHECK(hipMemcpyAsync(logits_, logits_host_, 4096, hipMemcpyHostToDevice, cp_));
+  HIP_CHECK(hipStreamSynchronize(cp_));
+  HIP_CHECK(hipMemGetInfo(&f1, &tot));
+  st_.copy_stream_mib = (double(f0) - double(f1)) / 1048576.0;
+  const double used = double(tot - f1);
+  st_.vram_used_before_slots_gib = used / 1073741824.0;
+  int slots = cfg_.expert_slots;
+  if (slots <= 0) {
+    // auto: everything left under min(ceiling, total - margin) after every other allocation and the reserve
+    const double ceiling = std::min(cfg_.vram_ceiling_mib * 1048576.0, double(tot) - cfg_.vram_margin_mib * 1048576.0);
+    const double left = ceiling - used - cfg_.vram_reserve_mib * 1048576.0;
+    slots = left > 0 ? int(std::floor(left / double(ExpertRecord::kBytes))) : 0;
+    slots = std::min(slots, kLayers * kExperts);
+    if (slots < 16) {
+      char b[256];
+      std::snprintf(b, sizeof(b), "VRAM: only %.0f MiB left for expert slots under the %.0f MiB ceiling after %.0f MiB "
+                    "used and %.0f MiB reserve (need >= 16 slots); refusing to start", left / 1048576.0,
+                    ceiling / 1048576.0, used / 1048576.0, cfg_.vram_reserve_mib);
+      fail(b);
+    }
+  }
+  cache_ = std::make_unique<ExpertCache>(*harena_, arena_, slots, cfg_.cache_policy, s_, cp_);
+  st_.slots = cache_->slots();
+  st_.slots_gib = gib(size_t(st_.slots) * ExpertRecord::kBytes);
+  if (!cfg_.expert_profile.empty()) {
+    if (cache_->load_profile(cfg_.expert_profile)) {
+      const int n = cfg_.preload ? cache_->preload_hottest() : 0;
+      if (cfg_.verbose)
+        std::printf("[cache] profile %s loaded; preloaded %d hottest experts\n", cfg_.expert_profile.c_str(), n);
+    } else if (cfg_.verbose) {
+      std::printf("[cache] profile %s does not exist yet: starting cold, it will be written on exit\n",
+                  cfg_.expert_profile.c_str());
+    }
+  }
+  st_.cache_init_s = now_s() - t0;
+}
+
+void Engine::save_profile() const {
+  if (!cfg_.expert_profile.empty() && cache_) cache_->save_profile(cfg_.expert_profile);
+}
+
 Engine::~Engine() {
   if (s_) (void)hipStreamSynchronize(s_);
+  if (cp_) (void)hipStreamSynchronize(cp_);
+  cache_.reset();
   for (void* p : {(void*)logits_host_, (void*)resid_host_, (void*)sid_host_, (void*)ids_host_, (void*)sel_host_,
-                  (void*)dec_sel_host_, (void*)ple_raw_host_, (void*)embed_rows_host_, (void*)staging_,
+                  (void*)dec_sel_host_, (void*)ple_raw_host_, (void*)embed_rows_host_, (void*)psid_host_,
                   (void*)up_[0].host, (void*)up_[1].host})
     if (p) (void)hipHostFree(p);
   for (auto& u : up_)
     if (u.ev) (void)hipEventDestroy(u.ev);
-  for (auto& e : staging_ev_)
-    if (e) (void)hipEventDestroy(e);
+  for (auto& e : tev_) (void)hipEventDestroy(e);
   if (ev_router_) (void)hipEventDestroy(ev_router_);
   kv_.reset();
+  if (cp_) (void)hipStreamDestroy(cp_);
   if (s_) (void)hipStreamDestroy(s_);
 }
 
@@ -61,6 +139,7 @@ const bf16* Engine::up(const std::string& name, std::initializer_list<int64_t> s
   const size_t nb = st_files_->info(name).nbytes;
   void* d = arena_.alloc(nb, name == "lm_head.weight" ? "lm_head" : "dense_bf16");
   HIP_CHECK(hipMemcpy(d, src, nb, hipMemcpyHostToDevice));
+  st_files_->drop_pages(name);  // the VRAM copy is the one used; release the page cache
   st_.dense_bytes += nb;
   return static_cast<const bf16*>(d);
 }
@@ -170,15 +249,9 @@ void Engine::load() {
   items_ = static_cast<k::MoeItem*>(fz(size_t(kExperts) * sizeof(k::MoeItem), "activations"));
   ple_raw_dev_ = static_cast<uint8_t*>(fz(R * kPleHeads * kPleRowBytes, "activations"));
   embed_rows_dev_ = static_cast<bf16*>(fz(R * kHidden * 2, "activations"));
-
-  // ---- expert slots
-  slots_ = static_cast<uint8_t*>(arena_.alloc(size_t(cfg_.expert_slots) * ExpertRecord::kBytes, "expert_slots"));
-  slot_of_.assign(size_t(kLayers) * kExperts, -1);
-  slot_key_.assign(cfg_.expert_slots, -1);
-  slot_pin_.assign(cfg_.expert_slots, 0);
-  lru_prev_.assign(cfg_.expert_slots, -1);
-  lru_next_.assign(cfg_.expert_slots, -1);
-  for (int i = cfg_.expert_slots - 1; i >= 0; --i) free_slots_.push_back(i);
+  Rp_ = f(R * kExperts); pw_ = f(R * kTopK); pswd_ = f(R * kTopK); hcact_ = f(R * kHcLow);
+  pids_ = in(R * kTopK); psid_ = in(R * kTopK);
+  taps_dev_ = f(size_t(kMaxLogitRows) * kNumTaps * kWidth);
 
   // ---- host pinned
   auto hp = [&](size_t bytes) {
@@ -194,14 +267,14 @@ void Engine::load() {
   dec_sel_host_ = static_cast<int*>(hp(size_t(kNumQsa) * kIdxTopBlocks * 4));
   ple_raw_host_ = static_cast<uint8_t*>(hp(R * kPleHeads * kPleRowBytes));
   embed_rows_host_ = static_cast<uint16_t*>(hp(R * kHidden * 2));
-  staging_ = static_cast<uint8_t*>(hp(size_t(kStaging) * ExpertRecord::kBytes));
+  psid_host_ = static_cast<int*>(hp(R * kTopK * 4));
+  ple_ids_.resize(R * kPleHeads);
   up_bytes_ = std::max(kUploadBytes, size_t(attn_rows_) * (sizeof(k::AttnRow) + kIdxTopBlocks * 4) +
                                          size_t(kExperts) * sizeof(k::MoeItem) + R * kTopK * 4 + 4096);
   for (auto& u : up_) {
     u.host = static_cast<uint8_t*>(hp(up_bytes_));
     HIP_CHECK(hipEventCreateWithFlags(&u.ev, hipEventDisableTiming));
   }
-  for (auto& e : staging_ev_) HIP_CHECK(hipEventCreateWithFlags(&e, hipEventDisableTiming));
   HIP_CHECK(hipEventCreateWithFlags(&ev_router_, hipEventDisableTiming));
 }
 
@@ -216,60 +289,16 @@ void Engine::upload_end(const void* host_src, void* dev_dst, size_t bytes) {
   HIP_CHECK(hipMemcpyAsync(dev_dst, host_src, bytes, hipMemcpyHostToDevice, s_));
 }
 
-// ============================================================ expert slot cache
-void Engine::lru_unlink(int s) {
-  const int p = lru_prev_[s], n = lru_next_[s];
-  if (p >= 0) lru_next_[p] = n;
-  else if (lru_head_ == s) lru_head_ = n;
-  if (n >= 0) lru_prev_[n] = p;
-  else if (lru_tail_ == s) lru_tail_ = p;
-  lru_prev_[s] = lru_next_[s] = -1;
-}
-void Engine::lru_front(int s) {
-  lru_prev_[s] = -1;
-  lru_next_[s] = lru_head_;
-  if (lru_head_ >= 0) lru_prev_[lru_head_] = s;
-  lru_head_ = s;
-  if (lru_tail_ < 0) lru_tail_ = s;
-}
-
-const uint8_t* Engine::expert_record(int L, int e) {
-  const int key = L * kExperts + e;
-  int s = slot_of_[size_t(key)];
-  if (s >= 0) {
-    ++st_.expert_hits;
-    lru_unlink(s);
-    lru_front(s);
-    slot_pin_[size_t(s)] = moe_epoch_;
-    return slots_ + size_t(s) * ExpertRecord::kBytes;
+// ============================================================ timing
+void Engine::mark(int cat) {
+  if (!tnow_) return;
+  if (tcat_.size() >= tev_.size()) {
+    hipEvent_t e;
+    HIP_CHECK(hipEventCreate(&e));
+    tev_.push_back(e);
   }
-  ++st_.expert_misses;
-  const double t0 = now_s();
-  if (!free_slots_.empty()) {
-    s = free_slots_.back();
-    free_slots_.pop_back();
-  } else {
-    s = lru_tail_;
-    while (s >= 0 && slot_pin_[size_t(s)] == moe_epoch_) s = lru_prev_[size_t(s)];
-    if (s < 0) fail("expert slot cache: every slot is in use by the current layer");
-    lru_unlink(s);
-    slot_of_[size_t(slot_key_[size_t(s)])] = -1;
-  }
-  const int si = staging_i_;
-  staging_i_ = (staging_i_ + 1) % kStaging;
-  if (staging_used_[si]) HIP_CHECK(hipEventSynchronize(staging_ev_[si]));
-  uint8_t* stg = staging_ + size_t(si) * ExpertRecord::kBytes;
-  pack_expert(*st_files_, L, e, stg);
-  uint8_t* dst = slots_ + size_t(s) * ExpertRecord::kBytes;
-  HIP_CHECK(hipMemcpyAsync(dst, stg, ExpertRecord::kBytes, hipMemcpyHostToDevice, s_));
-  HIP_CHECK(hipEventRecord(staging_ev_[si], s_));
-  staging_used_[si] = true;
-  st_.expert_upload_s += now_s() - t0;
-  slot_of_[size_t(key)] = s;
-  slot_key_[size_t(s)] = key;
-  slot_pin_[size_t(s)] = moe_epoch_;
-  lru_front(s);
-  return dst;
+  HIP_CHECK(hipEventRecord(tev_[tcat_.size()], s_));
+  tcat_.push_back(cat);
 }
 
 // ============================================================ blocks
@@ -281,7 +310,7 @@ void Engine::hc(const HcW& w, int M, float* inj) {
   g.add(w.down, dd_, kHcLow, kLdDD);
   if (inj) g.add(w.inj, dd_ + kHcLow, kHc, kLdDD);
   k::gemv(g, M, s_);
-  k::hc_up_mix(dd_, kLdDD, w.up, n_, kWidth, mixed_, kHidden, inj, M, s_);
+  k::hc_up_mix(dd_, kLdDD, w.up, n_, kWidth, mixed_, kHidden, inj, M, s_, hcact_);
 }
 
 void Engine::gdn(int L, int M) {
@@ -420,8 +449,24 @@ void Engine::qsa(int L, int p0, int M) {
   k::gemv(o, M, s_);
 }
 
+void Engine::moe_launch(const k::MoeItem* items_dev, const k::MoeItem* items_host, int n, int M) {
+  (void)M;
+  if (n <= 0) return;
+  int maxc = 0;
+  for (int i = 0; i < n; ++i) maxc = std::max(maxc, items_host[i].count);
+  k::moe_gateup(items_dev, n, members_, maxc, mixed_, kHidden, H_, s_);
+  k::moe_down(items_dev, n, members_, maxc, H_, Ye_, s_);
+}
+
+// MoE of layer L. Router (+ predicted router of L+1) -> one host sync for the ids while the GPU runs the
+// shared expert -> per batch of <= slots distinct experts: acquire (hits pinned, misses copied on the copy
+// stream), launch the resident experts first, then the missing ones in groups after their copy events ->
+// prefetch L+1's predicted experts -> combine in the fixed id order. Each (row, expert) output is written
+// by exactly one launch with the same per-row arithmetic, so the result does not depend on hits, misses,
+// grouping, batching or timing.
 void Engine::moe(int L, int p0, int M) {
   const LayerW& w = L_[L];
+  const bool pred = (cfg_.prefetch == 1 || (cfg_.prefetch == 2 && M > kMaxLogitRows)) && L + 1 < kLayers;
   k::Gemv g;
   g.K = kHidden;
   g.X = mixed_;
@@ -430,11 +475,16 @@ void Engine::moe(int L, int p0, int M) {
   g.add(w.sh_gate, Rt_ + kExperts, kSharedInter, kLdRt);
   g.add(w.sh_up, Rt_ + kExperts + kSharedInter, kSharedInter, kLdRt);
   g.add(w.sh_gw, Rt_ + kExperts + 2 * kSharedInter, 1, kLdRt);
+  if (pred) g.add(L_[L + 1].router, Rp_, kExperts, kExperts);
   k::gemv(g, M, s_);
   k::router_topk(Rt_, kLdRt, M, ids_, wd_, sid_, swd_, s_);
+  if (pred) k::router_topk(Rp_, kExperts, M, pids_, pw_, psid_, pswd_, s_);
   HIP_CHECK(hipMemcpyAsync(sid_host_, sid_, size_t(M) * kTopK * 4, hipMemcpyDeviceToHost, s_));
   if (rec_) HIP_CHECK(hipMemcpyAsync(ids_host_, ids_, size_t(M) * kTopK * 4, hipMemcpyDeviceToHost, s_));
+  if (pred) HIP_CHECK(hipMemcpyAsync(psid_host_, psid_, size_t(M) * kTopK * 4, hipMemcpyDeviceToHost, s_));
   HIP_CHECK(hipEventRecord(ev_router_, s_));
+  const uint64_t done_epoch = cache_->last_ended_epoch();  // every batch ended so far precedes ev_router_
+  mark(T_ROUTER);
   // shared expert does not depend on the routing: the GPU runs it while the host waits for the ids
   k::silu_mul(Rt_ + kExperts, kLdRt, Rt_ + kExperts + kSharedInter, kLdRt, shh_, kSharedInter, M, s_);
   {
@@ -445,42 +495,92 @@ void Engine::moe(int L, int p0, int M) {
     d.add(w.sh_down, shared_, kHidden, kHidden);
     k::gemv(d, M, s_);
   }
-  const double t0 = now_s();
-  HIP_CHECK(hipEventSynchronize(ev_router_));
-  st_.moe_wait_s += now_s() - t0;
-  ++moe_epoch_;
-  // unique experts (ascending id) and their (row, slot) members
+  mark(T_SHARED);
+  {
+    const double t0 = now_s();
+    HIP_CHECK(hipEventSynchronize(ev_router_));
+    st_.moe_wait_s += now_s() - t0;
+  }
+  const double th = now_s();
+  cache_->set_compute_done(done_epoch);
+  cache_->set_phase(M > kMaxLogitRows ? 1 : 0);
+  // unique experts (ascending id) and their (row, slot) members, members in row order inside each expert
   int cnt[kExperts] = {0};
   for (int i = 0; i < M * kTopK; ++i) {
     const int e = sid_host_[i];
     if (e < 0 || e >= kExperts) fail("router produced an invalid expert id");
     cnt[e]++;
   }
-  uint8_t* ub = upload_begin();
-  auto* items = reinterpret_cast<k::MoeItem*>(ub);
-  int* members = reinterpret_cast<int*>(ub + size_t(kExperts) * sizeof(k::MoeItem));
-  int first[kExperts], nitems = 0, off = 0, maxc = 0;
+  int uniq[kExperts], first[kExperts], fill_[kExperts], nu = 0, off = 0;
   for (int e = 0; e < kExperts; ++e) {
     if (!cnt[e]) continue;
-    items[nitems] = k::MoeItem{expert_record(L, e), off, cnt[e]};
+    uniq[nu++] = e;
     first[e] = off;
+    fill_[e] = 0;
     off += cnt[e];
-    maxc = std::max(maxc, cnt[e]);
-    cnt[e] = 0;
-    ++nitems;
   }
-  for (int i = 0; i < M * kTopK; ++i) {  // members in row order inside each item
-    const int e = sid_host_[i];
-    members[first[e] + cnt[e]++] = i;
+  const int cap = cache_->slots();
+  struct Pend {
+    k::MoeItem it;
+    uint64_t seq;
+  };
+  std::vector<Pend> pend;
+  for (int b0 = 0; b0 < nu; b0 += cap) {  // sub-batches when a layer needs more distinct experts than slots
+    const int b1 = std::min(nu, b0 + cap);
+    uint8_t* ub = upload_begin();
+    auto* items = reinterpret_cast<k::MoeItem*>(ub);
+    int* members = reinterpret_cast<int*>(ub + size_t(kExperts) * sizeof(k::MoeItem));
+    if (b0 == 0)
+      for (int i = 0; i < M * kTopK; ++i) {
+        const int e = sid_host_[i];
+        members[first[e] + fill_[e]++] = i;
+      }
+    else
+      std::memcpy(members, reinterpret_cast<int*>(up_[up_i_ ^ 1].host + size_t(kExperts) * sizeof(k::MoeItem)),
+                  size_t(M) * kTopK * 4);
+    int nready = 0;
+    pend.clear();
+    for (int u = b0; u < b1; ++u) {
+      const int e = uniq[u];
+      const ExpertCache::Ref r = cache_->acquire(L, e, cnt[e]);
+      const k::MoeItem it{r.rec, first[e], cnt[e]};
+      if (r.seq == 0 || cache_->copy_done(r.seq)) items[nready++] = it;
+      else pend.push_back(Pend{it, r.seq});
+    }
+    std::stable_sort(pend.begin(), pend.end(), [](const Pend& x, const Pend& y) { return x.seq < y.seq; });
+    for (size_t i = 0; i < pend.size(); ++i) items[nready + int(i)] = pend[i].it;
+    const int n = nready + int(pend.size());
+    upload_end(items, items_, size_t(n) * sizeof(k::MoeItem));
+    upload_end(members, members_, size_t(M) * kTopK * 4);
+    HIP_CHECK(hipEventRecord(up_[up_i_].ev, s_));
+    up_[up_i_].used = true;
+    up_i_ ^= 1;
+    mark(T_MOE_SYNC);
+    if (nready) {
+      moe_launch(items_, items, nready, M);
+      mark(T_EXP_HIT);
+    }
+    for (int g0 = nready; g0 < n; g0 += cfg_.miss_group) {
+      const int g1 = std::min(n, g0 + cfg_.miss_group);
+      cache_->wait_copy(pend[size_t(g1 - 1 - nready)].seq, s_);  // copies complete in order
+      mark(T_DMA_WAIT);
+      moe_launch(items_ + g0, items + g0, g1 - g0, M);
+      mark(T_EXP_MISS);
+    }
+    cache_->batch_end();
   }
-  upload_end(items, items_, size_t(nitems) * sizeof(k::MoeItem));
-  upload_end(members, members_, size_t(M) * kTopK * 4);
-  HIP_CHECK(hipEventRecord(up_[up_i_].ev, s_));
-  up_[up_i_].used = true;
-  up_i_ ^= 1;
-  k::moe_gateup(items_, nitems, members_, maxc, mixed_, kHidden, H_, s_);
-  k::moe_down(items_, nitems, members_, maxc, H_, Ye_, s_);
+  if (pred) {  // next-layer prefetch: predicted experts of L+1 (union over the rows), ascending id
+    bool want[kExperts] = {false};
+    for (int i = 0; i < M * kTopK; ++i) {
+      const int e = psid_host_[i];
+      if (e >= 0 && e < kExperts) want[e] = true;
+    }
+    for (int e = 0; e < kExperts; ++e)
+      if (want[e]) cache_->prefetch(L + 1, e);
+  }
+  st_.expert_upload_s += now_s() - th;
   k::moe_combine(Ye_, swd_, shared_, Rt_ + kExperts + 2 * kSharedInter, kLdRt, out_, M, s_);
+  mark(T_COMBINE);
   if (rec_)
     for (int m = 0; m < M; ++m)
       std::memcpy(dec_[dec_.size() - size_t(M) + size_t(m)].experts[L], ids_host_ + size_t(m) * kTopK, kTopK * 4);
@@ -490,10 +590,17 @@ void Engine::moe(int L, int p0, int M) {
 void Engine::ple(int p0, int M) {
   {
     const double t0 = now_s();
-    std::vector<int64_t> ids(size_t(M) * kPleHeads);
-    for (int m = 0; m < M; ++m) hash_->ids(hist_, p0 + m, ids.data() + size_t(m) * kPleHeads);
-    ple_->read_rows(ids.data(), M * kPleHeads, ple_raw_host_);
-    st_.ple_read_s += now_s() - t0;
+    if (cfg_.ple_prefetch) {
+      ple_->wait();  // reads were submitted before layer 0
+      st_.ple_wait_s += now_s() - t0;
+      st_.ple_wait_phase_s[M > 8 ? 1 : 0] += now_s() - t0;
+    } else {
+      for (int m = 0; m < M; ++m) hash_->ids(hist_, p0 + m, ple_ids_.data() + size_t(m) * kPleHeads);
+      ple_->read_rows(ple_ids_.data(), M * kPleHeads, ple_raw_host_);
+      st_.ple_read_s += now_s() - t0;
+      st_.ple_wait_s += now_s() - t0;
+      st_.ple_wait_phase_s[M > 8 ? 1 : 0] += now_s() - t0;
+    }
   }
   HIP_CHECK(hipMemcpyAsync(ple_raw_dev_, ple_raw_host_, size_t(M) * kPleHeads * kPleRowBytes, hipMemcpyHostToDevice,
                            s_));
@@ -524,6 +631,9 @@ const float* Engine::forward(const int* toks, int M, int nlogits, float* resid) 
   hist_.insert(hist_.end(), toks, toks + M);
   ++st_.forwards;
   st_.rows += uint64_t(M);
+  tphase_ = M > kMaxLogitRows ? 1 : 0;
+  st_.rows_phase[tphase_] += uint64_t(M);
+  st_.forwards_phase[tphase_]++;
   R_cur_ = M;
   if (rec_) {
     for (int m = 0; m < M; ++m) {
@@ -533,24 +643,47 @@ const float* Engine::forward(const int* toks, int M, int nlogits, float* resid) 
       dec_.push_back(std::move(d));
     }
   }
+  // PLE rows depend on token ids only: issue the reads now, reap them before layer 1
+  if (cfg_.ple_prefetch) {
+    const double t0 = now_s();
+    for (int m = 0; m < M; ++m) hash_->ids(hist_, p0 + m, ple_ids_.data() + size_t(m) * kPleHeads);
+    ple_->submit(ple_ids_.data(), M * kPleHeads, ple_raw_host_);
+    st_.ple_read_s += now_s() - t0;
+  }
+  tcat_.clear();
+  tnow_ = cfg_.timing &&
+          (tphase_ == 1 || (st_.forwards_phase[0] - 1) % uint64_t(std::max(1, cfg_.timing_sample)) == 0);
+  if (tnow_) {
+    st_.timed_rows[tphase_] += uint64_t(M);
+    st_.timed_forwards[tphase_]++;
+  }
+  mark(-1);
   for (int i = 0; i < kNumQsa; ++i) dev_sel_pending_[i] = false;
   for (int m = 0; m < M; ++m)
     std::memcpy(embed_rows_host_ + size_t(m) * kHidden, embed_host_ + size_t(toks[m]) * kHidden, kHidden * 2);
   HIP_CHECK(hipMemcpyAsync(embed_rows_dev_, embed_rows_host_, size_t(M) * kHidden * 2, hipMemcpyHostToDevice, s_));
   k::embed_rows(embed_rows_dev_, x_, M, s_);
+  mark(T_EMBED);
   // pending residual update: x += out * inj (fused into the next grouped norm)
   const float* pend_inj = nullptr;
   auto capture = [&](int L) {
     if (resid)
       HIP_CHECK(hipMemcpy2DAsync(resid_host_ + size_t(L) * kWidth, size_t(kLayers) * kWidth * 4, x_, kWidth * 4,
                                  kWidth * 4, M, hipMemcpyDeviceToHost, s_));
+    if (taps_on_ && M <= kMaxLogitRows)
+      for (int t = 0; t < kNumTaps; ++t)
+        if (kTapLayers[t] == L)
+          HIP_CHECK(hipMemcpy2DAsync(taps_dev_ + size_t(t) * kWidth, size_t(kNumTaps) * kWidth * 4, x_, kWidth * 4,
+                                     kWidth * 4, M, hipMemcpyDeviceToDevice, s_));
   };
   for (int L = 0; L < kLayers; ++L) {
     if (L == kPleLayer) {
       // finish layer 0 (x += out * inj), then PLE adds to the residual before layer 1's attention HC
       k::add_norm(x_, kWidth, out_, kHidden, pend_inj, kHc, L_[L].ahc.norm, n_, kWidth, kHc, true, M, s_);
       capture(L - 1);
+      mark(T_HC);
       ple(p0, M);
+      mark(T_PLE);
       k::add_norm(x_, kWidth, nullptr, 0, nullptr, 0, L_[L].ahc.norm, n_, kWidth, kHc, true, M, s_);
     } else {
       k::add_norm(x_, kWidth, pend_inj ? out_ : nullptr, kHidden, pend_inj, kHc, L_[L].ahc.norm, n_, kWidth, kHc,
@@ -558,15 +691,23 @@ const float* Engine::forward(const int* toks, int M, int nlogits, float* resid) 
       if (L > 0) capture(L - 1);
     }
     hc(L_[L].ahc, M, inj_a_);
-    if (is_qsa(L)) qsa(L, p0, M);
-    else gdn(L, M);
+    mark(T_HC);
+    if (is_qsa(L)) {
+      qsa(L, p0, M);
+      mark(T_QSA);
+    } else {
+      gdn(L, M);
+      mark(T_GDN);
+    }
     k::add_norm(x_, kWidth, out_, kHidden, inj_a_, kHc, L_[L].mhc.norm, n_, kWidth, kHc, true, M, s_);
     hc(L_[L].mhc, M, inj_m_);
+    mark(T_HC);
     moe(L, p0, M);
     pend_inj = inj_m_;
   }
   k::add_norm(x_, kWidth, out_, kHidden, pend_inj, kHc, mixer_.norm, n_, kWidth, kHc, true, M, s_);
   capture(kLayers - 1);
+  mark(T_HC);
   if (nlogits > 0) {
     const int r0 = M - nlogits;
     k::Gemv g;
@@ -583,9 +724,22 @@ const float* Engine::forward(const int* toks, int M, int nlogits, float* resid) 
     lh.add(lm_head_, logits_, kVocab, kVocab);
     k::gemv(lh, nlogits, s_);
     HIP_CHECK(hipMemcpyAsync(logits_host_, logits_, size_t(nlogits) * kVocab * 4, hipMemcpyDeviceToHost, s_));
+    mark(T_LMHEAD);
   }
   HIP_CHECK(hipStreamSynchronize(s_));
   HIP_CHECK(hipGetLastError());
+  if (tnow_) {
+    for (size_t i = 1; i < tcat_.size(); ++i) {
+      float ms = 0.f;
+      HIP_CHECK(hipEventElapsedTime(&ms, tev_[i - 1], tev_[i]));
+      if (tcat_[i] >= 0) st_.gpu_ms[tphase_][tcat_[i]] += ms;
+    }
+  }
+  {
+    const ExpertCacheStats& cs = cache_->stats();
+    st_.expert_hits = cs.hits[0] + cs.hits[1];
+    st_.expert_misses = cs.misses[0] + cs.misses[1];
+  }
   if (rec_) {
     for (int qi = 0; qi < kNumQsa; ++qi)
       if (dev_sel_pending_[qi])
@@ -594,6 +748,10 @@ const float* Engine::forward(const int* toks, int M, int nlogits, float* resid) 
   }
   if (resid) std::memcpy(resid, resid_host_, size_t(M) * kLayers * kWidth * 4);
   return logits_host_;
+}
+
+void Engine::copy_taps(float* host, int M) const {
+  HIP_CHECK(hipMemcpy(host, taps_dev_, size_t(M) * kNumTaps * kWidth * 4, hipMemcpyDeviceToHost));
 }
 
 void Engine::rollback_to(int len) {

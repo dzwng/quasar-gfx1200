@@ -95,11 +95,7 @@ uint64_t fnv(const float* x, size_t n) {
   return h;
 }
 
-double vram_used_gib() {
-  size_t fr = 0, tot = 0;
-  HIP_CHECK(hipMemGetInfo(&fr, &tot));
-  return gib(tot - fr);
-}
+double vram_used_gib() { return device_used_gib(); }
 
 void usage() {
   std::fprintf(stderr,
@@ -109,9 +105,15 @@ void usage() {
                "            [--record-decisions F] [--no-stop]\n"
                "  KV      : [--kv-mode paged|contiguous] [--kv-hot-mib N | --kv-hot-blocks N]\n"
                "            [--kv-warm-mib N | --kv-warm-blocks N] [--kv-cold-dir D] [--kv-stage-units N]\n"
-               "            [--host-staging]  (never use the device single-row gather)\n"
+               "            [--host-staging]  (never use the device single-row gather) [--kv-warm-direct on|off]\n"
                "  tests   : [--repeat-gen]  generate uncommitted, roll back, regenerate committed: bitwise compare\n"
-               "  misc    : [--model DIR] [--ple uring|pread] [--quiet]\n");
+               "  experts : [--expert-slots N|auto] [--cache-policy lru|lfu] [--prefetch prefill|router|none] [--miss-group N]\n"
+               "            [--expert-profile F] [--no-preload] [--no-profile-save]\n"
+               "            [--reserve-mib N (800)] [--vram-ceiling-mib N (15974)] [--vram-margin-mib N (150)]\n"
+               "  host    : [--host-reserve-mib N (2048)] [--arena-threads N] [--arena-buffered]\n"
+               "            [--arena-pageable-layers N] [--arena-verify N]  (byte-compare N records with the checkpoint)\n"
+               "  misc    : [--model DIR] [--ple uring|pread] [--ple-prefetch on|off] [--timing] [--timing-sample N]\n"
+               "            [--quiet]\n");
 }
 
 }  // namespace
@@ -119,7 +121,8 @@ void usage() {
 int main(int argc, char** argv) {
   try {
     EngineConfig cfg;
-    cfg.expert_slots = 4096;
+    int arena_verify = 0;
+    bool profile_save = true;
     const char* envm = std::getenv("MODEL");
     cfg.model_dir = envm ? envm : "/home/zwng/Documents/Models/qwen4-35b-a3b/uncens--dealignai--nvfp4";
     std::string tokens_path, dump_path, out_tokens, logits_path, state_path, pstate_path, dec_path;
@@ -141,7 +144,32 @@ int main(int argc, char** argv) {
       else if (a == "--dump-state-prefill") pstate_path = next();
       else if (a == "--record-decisions") dec_path = next();
       else if (a == "--max-ctx") cfg.max_ctx = std::stoi(next());
-      else if (a == "--expert-slots") cfg.expert_slots = std::stoi(next());
+      else if (a == "--expert-slots") {
+        const std::string v = next();
+        cfg.expert_slots = v == "auto" ? -1 : std::stoi(v);
+      } else if (a == "--cache-policy") {
+        const std::string v = next();
+        if (v != "lru" && v != "lfu") fail("--cache-policy lru|lfu");
+        cfg.cache_policy = v == "lru" ? CachePolicy::LRU : CachePolicy::LFU;
+      } else if (a == "--prefetch") {
+        const std::string v = next();
+        if (v != "none" && v != "router" && v != "prefill") fail("--prefetch prefill|router|none");
+        cfg.prefetch = v == "router" ? 1 : v == "prefill" ? 2 : 0;
+      } else if (a == "--miss-group") cfg.miss_group = std::stoi(next());
+      else if (a == "--expert-profile") cfg.expert_profile = next();
+      else if (a == "--no-preload") cfg.preload = false;
+      else if (a == "--no-profile-save") profile_save = false;
+      else if (a == "--reserve-mib") cfg.vram_reserve_mib = std::stod(next());
+      else if (a == "--vram-ceiling-mib") cfg.vram_ceiling_mib = std::stod(next());
+      else if (a == "--vram-margin-mib") cfg.vram_margin_mib = std::stod(next());
+      else if (a == "--host-reserve-mib") cfg.host_reserve_mib = std::stod(next());
+      else if (a == "--arena-threads") cfg.arena.threads = std::stoi(next());
+      else if (a == "--arena-buffered") cfg.arena.direct_io = false;
+      else if (a == "--arena-pageable-layers") cfg.arena.force_pageable_layers = std::stoi(next());
+      else if (a == "--arena-verify") arena_verify = std::stoi(next());
+      else if (a == "--ple-prefetch") cfg.ple_prefetch = next() != "off";
+      else if (a == "--timing") cfg.timing = true;
+      else if (a == "--timing-sample") { cfg.timing = true; cfg.timing_sample = std::stoi(next()); }
       else if (a == "--prefill-chunk") chunk = std::stoi(next());
       else if (a == "--out-tokens") out_tokens = next();
       else if (a == "--no-stop") stop = false;
@@ -159,6 +187,7 @@ int main(int argc, char** argv) {
       else if (a == "--kv-cold-dir") cfg.kv.cold_dir = next();
       else if (a == "--kv-stage-units") cfg.kv.stage_units = std::stoi(next());
       else if (a == "--host-staging") cfg.host_staging_only = true;
+      else if (a == "--kv-warm-direct") cfg.kv.warm_direct = next() != "off";
       else if (a == "-h" || a == "--help") { usage(); return 0; }
       else { usage(); fail("unknown argument " + a); }
     }
@@ -171,10 +200,35 @@ int main(int argc, char** argv) {
 
     HIP_CHECK(hipSetDevice(0));
     const double vram0 = vram_used_gib();
+    const long long avail_start = mem_available_bytes();
     Engine eng(cfg);
     const EngineStats& s0 = eng.stats();
-    std::printf("[quasar] load %.2f s (dense upload %.2f s, %.2f GiB BF16), PLE backend %s %s\n", s0.load_s,
-                s0.upload_s, gib(s0.dense_bytes), eng.ple_backend(), eng.ple_note().c_str());
+    std::printf("[quasar] load %.2f s (expert arena %.2f s, dense upload %.2f s = %.2f GiB BF16, cache init %.2f s), "
+                "PLE backend %s %s\n", s0.load_s, s0.arena_s, s0.upload_s, gib(s0.dense_bytes), s0.cache_init_s,
+                eng.ple_backend(), eng.ple_note().c_str());
+    {
+      const HostArenaStats& ha = eng.host_arena().stats();
+      std::printf("[arena] %d experts x %zu B = %.3f GiB host: pinned layers %d, pageable layers %d; alloc %.2f s, "
+                  "fill %.2f s (%.2f GB/s, %s, %zu pieces, %.2f GiB read); MemAvailable %.2f -> %.2f GiB\n",
+                  kLayers * kExperts, ExpertRecord::kBytes, gib(HostArena::bytes()), ha.pinned_layers,
+                  ha.pageable_layers, ha.alloc_s, ha.fill_s, ha.bytes_read / std::max(ha.fill_s, 1e-9) / 1e9,
+                  ha.direct_io ? "O_DIRECT" : "buffered+fadvise", ha.pieces, gib(ha.bytes_read),
+                  ha.mem_available_before / 1073741824.0, ha.mem_available_after / 1073741824.0);
+      if (arena_verify) {
+        const double tv = now_s();
+        int checked = 0;
+        const int bad = eng.host_arena().verify(*std::make_unique<ShardSet>(cfg.model_dir), arena_verify, &checked);
+        std::printf("[arena] verify: %d records byte-compared with pack_expert(checkpoint): %d mismatching (%s), "
+                    "%.1f s\n", checked, bad, bad ? "FAIL" : "PASS", now_s() - tv);
+        if (bad) return 4;
+      }
+    }
+    std::printf("[cache] slots %d (%.3f GiB, %s) policy %s, prefetch %s, miss group %d; device used before slots "
+                "%.3f GiB, copy stream %.1f MiB, reserve %.0f MiB, ceiling %.0f MiB, margin %.0f MiB; resident "
+                "after preload %d\n", s0.slots, s0.slots_gib, cfg.expert_slots > 0 ? "fixed" : "auto",
+                cfg.cache_policy == CachePolicy::LRU ? "lru" : "lfu", cfg.prefetch == 1 ? "router (all forwards)" : cfg.prefetch == 2 ? "router (prefill only)" : "none",
+                cfg.miss_group, s0.vram_used_before_slots_gib, s0.copy_stream_mib, cfg.vram_reserve_mib,
+                cfg.vram_ceiling_mib, cfg.vram_margin_mib, eng.cache().resident_count());
     std::printf("[quasar] KV %s\n", eng.kv().describe().c_str());
     std::printf("[quasar] VRAM engine arena %.3f GiB:", gib(eng.arena().total()));
     for (auto& c : eng.arena().by_category()) std::printf(" %s=%.1fMiB", c.first.c_str(), mib(c.second));
@@ -319,12 +373,13 @@ int main(int argc, char** argv) {
                 (unsigned long long)s.rows);
     const KvCounters& kc = eng.kv().counters();
     std::printf("[quasar] kv: hot hits %llu misses %llu evictions %llu | warm writes %llu fetches(warm->hot) %llu "
-                "evictions %llu | cold writes %llu fetches(cold->warm) %llu | host gathers %llu (units %llu) device "
+                "evictions %llu warm-direct %llu | cold writes %llu fetches(cold->warm) %llu | host gathers %llu (units %llu) device "
                 "gathers %llu | bytes h2d %.1f MiB d2h %.1f MiB d2d %.1f MiB cold-read %.1f MiB cold-write %.1f MiB "
                 "| syncs %llu | warm alloc %lld/%lld blocks | cold %s\n",
                 (unsigned long long)kc.hot_hits, (unsigned long long)kc.hot_misses,
                 (unsigned long long)kc.hot_evictions, (unsigned long long)kc.warm_writes,
                 (unsigned long long)kc.warm_fetches, (unsigned long long)kc.warm_evictions,
+                (unsigned long long)kc.warm_direct,
                 (unsigned long long)kc.cold_writes, (unsigned long long)kc.cold_fetches,
                 (unsigned long long)kc.host_gathers, (unsigned long long)kc.gathered_units,
                 (unsigned long long)kc.device_gathers, mib(kc.bytes_h2d), mib(kc.bytes_d2h), mib(kc.bytes_d2d),
@@ -333,6 +388,67 @@ int main(int argc, char** argv) {
                 eng.kv().cold_backend());
     std::printf("[quasar] VRAM device used at end %.3f GiB, peak sampled %.3f GiB (limit 15.6 GiB)\n", vram_used_gib(),
                 vram_peak);
+    // ---- expert cache + timing report
+    const ExpertCacheStats& cs = eng.cache().stats();
+    const double gen_steps = double(std::max<size_t>(1, hashA.size() + hashB.size()));
+    const uint64_t dec_hits = cs.hits[0], dec_miss = cs.misses[0];
+    std::printf("[cache] decode/verify: hits %llu misses %llu (hit rate %.2f%%, %.2f misses/token) | prefill: hits "
+                "%llu misses %llu (hit rate %.2f%%, %.2f misses/token) | prefetch issued %llu used %llu wasted %llu "
+                "already-resident %llu | copies %llu = %.2f GiB over PCIe (preload %llu), copy waits on compute %llu, "
+                "pageable staged %llu, host issue %.3f s\n",
+                (unsigned long long)dec_hits, (unsigned long long)dec_miss,
+                100.0 * dec_hits / std::max<double>(1, dec_hits + dec_miss),
+                dec_miss / std::max<double>(1, double(s.rows_phase[0])), (unsigned long long)cs.hits[1],
+                (unsigned long long)cs.misses[1], 100.0 * cs.hits[1] / std::max<double>(1, cs.hits[1] + cs.misses[1]),
+                cs.misses[1] / std::max<double>(1, double(s.rows_phase[1])), (unsigned long long)cs.prefetch_issued,
+                (unsigned long long)cs.prefetch_used, (unsigned long long)cs.prefetch_wasted,
+                (unsigned long long)cs.prefetch_resident, (unsigned long long)cs.copies, gib(cs.bytes_h2d),
+                (unsigned long long)cs.preload, (unsigned long long)cs.copy_waits_on_compute,
+                (unsigned long long)cs.staged_pageable, cs.host_issue_s);
+    std::printf("[quasar] PLE: ids+submit %.3f s, wait at layer 1 %.3f s total (%.4f ms/forward); decode/verify "
+                "%.4f ms/forward (%llu), prefill %.3f ms/forward (%llu)\n",
+                s.ple_read_s, s.ple_wait_s, 1e3 * s.ple_wait_s / std::max<double>(1, double(s.forwards)),
+                1e3 * s.ple_wait_phase_s[0] / std::max<double>(1, double(s.forwards_phase[0])),
+                (unsigned long long)s.forwards_phase[0],
+                1e3 * s.ple_wait_phase_s[1] / std::max<double>(1, double(s.forwards_phase[1])),
+                (unsigned long long)s.forwards_phase[1]);
+    if (cfg.timing) {
+      for (int ph = 0; ph < 2; ++ph) {
+        const double rows = double(std::max<uint64_t>(1, s.timed_rows[ph]));
+        double tot = 0;
+        for (int c = 0; c < T_NCAT; ++c) tot += s.gpu_ms[ph][c];
+        if (tot <= 0) continue;
+        std::printf("[timing] %s (%llu timed rows, %llu timed forwards) GPU ms/token: total %.3f |",
+                    ph ? "prefill" : "decode", (unsigned long long)s.timed_rows[ph],
+                    (unsigned long long)s.timed_forwards[ph], tot / rows);
+        for (int c = 0; c < T_NCAT; ++c) std::printf(" %s %.3f", time_cat_name(c), s.gpu_ms[ph][c] / rows);
+        std::printf("\n");
+      }
+    }
+    {
+      const double rss = proc_kb("VmRSS:") / 1048576.0, rss_anon = proc_kb("RssAnon:") / 1048576.0;
+      const long long avail_end = mem_available_bytes();
+      std::printf("[stats] prompt_tok=%zu prefill_s=%.3f prefill_tps=%.2f gen_tok=%zu gen_s=%.3f decode_tps=%.3f "
+                  "slots=%d policy=%s prefetch=%d dec_hit_rate=%.4f dec_misses_per_tok=%.3f pre_hit_rate=%.4f "
+                  "pre_misses_per_tok=%.3f pcie_gib=%.3f vram_used_end_gib=%.3f vram_peak_gib=%.3f rss_gib=%.2f "
+                  "rss_anon_gib=%.2f memavail_start_gib=%.2f memavail_end_gib=%.2f warm_alloc_blocks=%lld "
+                  "warm_cap_blocks=%lld cold_writes=%llu cold_reads=%llu load_s=%.2f arena_fill_s=%.2f "
+                  "ple_wait_ms_per_fwd=%.4f ple_wait_dec_ms=%.4f ple_wait_pre_ms=%.3f\n",
+                  prompt.size(), tp, prompt.size() / std::max(tp, 1e-9), generated.size(), tg,
+                  generated.size() > 1 ? (generated.size() - 1) / std::max(tg, 1e-9) : 0.0, s.slots,
+                  cfg.cache_policy == CachePolicy::LRU ? "lru" : "lfu", cfg.prefetch,
+                  dec_hits / std::max<double>(1, dec_hits + dec_miss), dec_miss / std::max<double>(1, double(s.rows_phase[0])),
+                  cs.hits[1] / std::max<double>(1, cs.hits[1] + cs.misses[1]),
+                  cs.misses[1] / std::max<double>(1, double(s.rows_phase[1])), gib(cs.bytes_h2d), vram_used_gib(),
+                  vram_peak, rss, rss_anon, avail_start / 1073741824.0, avail_end / 1073741824.0,
+                  (long long)eng.kv().warm_allocated_units(), (long long)eng.kv().warm_capacity_units(),
+                  (unsigned long long)kc.cold_writes, (unsigned long long)kc.cold_fetches, s0.load_s,
+                  eng.host_arena().stats().fill_s, 1e3 * s.ple_wait_s / std::max<double>(1, double(s.forwards)),
+                  1e3 * s.ple_wait_phase_s[0] / std::max<double>(1, double(s.forwards_phase[0])),
+                  1e3 * s.ple_wait_phase_s[1] / std::max<double>(1, double(s.forwards_phase[1])));
+      (void)gen_steps;
+    }
+    if (profile_save) eng.save_profile();
     std::printf("[quasar] host RSS %.2f GiB (anon %.2f GiB), peak RSS %.2f GiB\n", proc_kb("VmRSS:") / 1048576.0,
                 proc_kb("RssAnon:") / 1048576.0, proc_kb("VmHWM:") / 1048576.0);
     std::printf("[quasar] finite: %s\n", all_finite ? "yes" : "NO (NaN/Inf found)");

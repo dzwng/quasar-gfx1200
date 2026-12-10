@@ -31,9 +31,12 @@ struct KvConfig {
   int max_ctx = 4096;
   int64_t hot_units = 98304;  // 0.75 GiB of 8 KiB blocks, shared by the 10 QSA layers
   int64_t warm_units = -1;    // -1: min(6 GiB, MemAvailable - 2 GiB) at start
+  int64_t host_budget_bytes = -1;  // >= 0: additional cap on the warm pool (engine: MemAvailable before the
+                                   // pinned expert arena - arena - reserve - engine buffers)
   std::string cold_dir = "./kv_cold";
   int frontier_tokens = 1024;  // per-layer ring (power of two, >= chunk + 3 + speculative rows)
   int stage_units = 4096;      // staging capacity in units (>= 513)
+  bool warm_direct = true;     // host gathers read tier-2 blocks directly (copy kernel over PCIe), no tier-1 fill
   bool verbose = true;
 };
 
@@ -42,6 +45,7 @@ struct KvCounters {
   uint64_t warm_evictions = 0, hot_evictions = 0, host_gathers = 0, device_gathers = 0, gathered_units = 0;
   uint64_t bytes_h2d = 0, bytes_d2h = 0, bytes_d2d = 0, bytes_cold_read = 0, bytes_cold_write = 0;
   uint64_t stream_syncs = 0;
+  uint64_t warm_direct = 0;  // units copied to staging straight from tier 2
 };
 
 class KvStore {

@@ -40,7 +40,7 @@ target_compile_options(quasar_kernels PRIVATE ${QUASAR_FLAGS} ${QUASAR_HIP_FLAGS
 target_include_directories(quasar_kernels PUBLIC src)
 target_link_libraries(quasar_kernels PUBLIC quasar_host)
 
-add_library(quasar_core STATIC src/engine.cpp src/kv_store.cpp)
+add_library(quasar_core STATIC src/engine.cpp src/kv_store.cpp src/host_arena.cpp src/expert_cache.cpp)
 target_compile_options(quasar_core PRIVATE ${QUASAR_FLAGS} ${QUASAR_HIP_FLAGS})
 target_link_libraries(quasar_core PUBLIC quasar_kernels quasar_host)
 

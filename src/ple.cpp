@@ -93,8 +93,13 @@ void store_release(T* p, T v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
 
 bool PleReader::setup_uring(std::string& why) {
   io_uring_params p{};
-  entries_ = 64;
+  entries_ = 4096;  // a whole prefill chunk's reads (<= 256 rows x 16) in flight at once
   ring_fd_ = sys_io_uring_setup(entries_, &p);
+  if (ring_fd_ < 0) {
+    p = io_uring_params{};
+    entries_ = 64;
+    ring_fd_ = sys_io_uring_setup(entries_, &p);
+  }
   if (ring_fd_ < 0) {
     why = std::string("io_uring_setup: ") + std::strerror(errno);
     ring_fd_ = -1;
@@ -196,7 +201,84 @@ void PleReader::read_pread(const int64_t* rows, int n, uint8_t* dst) {
   }
 }
 
+unsigned PleReader::queue_more() {
+  unsigned tail = load_acquire(sq_tail_);
+  const unsigned mask = *sq_mask_;
+  auto* sqes = static_cast<io_uring_sqe*>(sqes_);
+  unsigned q = 0;
+  while (pend_sub_ < pend_n_ && pend_sub_ - pend_done_ < int(entries_)) {
+    const int64_t r = pend_rows_[pend_sub_];
+    const Shard& sh = shards_[size_t(r / kPleRowsPerShard)];
+    const unsigned idx = tail & mask;
+    io_uring_sqe* sqe = &sqes[idx];
+    std::memset(sqe, 0, sizeof(*sqe));
+    sqe->opcode = IORING_OP_READ;
+    sqe->fd = sh.fd;
+    sqe->off = sh.base + uint64_t(r % kPleRowsPerShard) * kPleRowBytes;
+    sqe->addr = reinterpret_cast<uint64_t>(pend_dst_ + size_t(pend_sub_) * kPleRowBytes);
+    sqe->len = kPleRowBytes;
+    sqe->user_data = uint64_t(pend_sub_);
+    sq_array_[idx] = idx;
+    ++tail;
+    ++pend_sub_;
+    ++q;
+  }
+  store_release(sq_tail_, tail);
+  return q;
+}
+
+void PleReader::enter(unsigned min_complete) {
+  for (;;) {
+    const unsigned to_submit = load_acquire(sq_tail_) - load_acquire(sq_head_);
+    if (to_submit == 0 && min_complete == 0) break;
+    const int rc = sys_io_uring_enter(ring_fd_, to_submit, min_complete, min_complete ? IORING_ENTER_GETEVENTS : 0);
+    if (rc < 0) {
+      if (errno == EINTR) continue;
+      fail(std::string("io_uring_enter: ") + std::strerror(errno));
+    }
+    break;
+  }
+  unsigned head = load_acquire(cq_head_);
+  const unsigned ctail = load_acquire(cq_tail_);
+  auto* cqes = static_cast<io_uring_cqe*>(cqes_);
+  while (head != ctail) {
+    const io_uring_cqe& c = cqes[head & *cq_mask_];
+    if (c.res != kPleRowBytes)
+      fail("io_uring read of PLE row " + std::to_string(pend_rows_[c.user_data]) + " returned " + std::to_string(c.res));
+    ++head;
+    ++pend_done_;
+  }
+  store_release(cq_head_, head);
+}
+
+void PleReader::submit(const int64_t* rows, int n, uint8_t* dst) {
+  if (pend_n_) wait();
+  for (int i = 0; i < n; ++i)
+    if (rows[i] < 0 || rows[i] >= int64_t(kPleShards) * kPleRowsPerShard) fail("PLE row id out of range");
+  if (n <= 0) return;
+  if (backend_ != Backend::IoUring) {
+    read_pread(rows, n, dst);
+    return;
+  }
+  pend_rows_ = rows;
+  pend_dst_ = dst;
+  pend_n_ = n;
+  pend_sub_ = pend_done_ = 0;
+  queue_more();
+  enter(0);
+}
+
+void PleReader::wait() {
+  if (!pend_n_) return;
+  while (pend_done_ < pend_n_) {
+    queue_more();
+    enter(1);
+  }
+  pend_n_ = 0;
+}
+
 void PleReader::read_rows(const int64_t* rows, int n, uint8_t* dst) {
+  if (pend_n_) wait();
   for (int i = 0; i < n; ++i)
     if (rows[i] < 0 || rows[i] >= int64_t(kPleShards) * kPleRowsPerShard) fail("PLE row id out of range");
   if (backend_ == Backend::IoUring) read_uring(rows, n, dst);
