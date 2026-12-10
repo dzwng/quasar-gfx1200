@@ -231,3 +231,19 @@ A disagreement explained by neither is a bug. Phase 2: all 3 explained (1 by (a)
    (draft-quality only).
 5. Per-token small transfers use kernels on pinned host memory (`--host-direct`, default on); `hipMemcpyAsync` is no
    longer on the per-token path.
+
+## 11. Phase 5 amendments (measured)
+
+1. Drafters: `off | dflash2 | mtp | pld | dflash2+pld | mtp+pld`; all verified through the same exact path
+   (spec gate 38/38, stress 40/40, tokens + final state identical to off).
+2. Prefix bank: uncompressed native-dtype nodes with section hashes; restore == fresh run byte for byte; whole-node
+   LRU deletion only; corrupted nodes are refused.
+3. Vision: CPU sidecar (0 VRAM, RSS 3.58 GiB), embeddings spliced at placeholder positions; image prompts run with
+   spec off or pld only, and without the prefix bank (BLOCKERS B5.5).
+4. Long context: 256K needle recall 4/4; 719,987-token run under `--max-ctx 1048576` passed (VRAM 15.49 GiB,
+   13.7 GiB in the NVMe tier). A full 1,048,576-token run is still owed (Phase 6).
+5. Warm KV tier: the automatic 6 GiB size thrashes host swap at >= 256K with a drafter loaded; 3 GiB is the safe
+   value until automatic sizing is fixed (BLOCKERS B5.6).
+6. hipGraph: <= 0.5 % ceiling, not used (B5.1).
+7. Best-mode speed: prose 60.5, code 75.5, security 67.7, copy-heavy 117.7, 64K 55.1, 256K ~39, 720K 30.3 tok/s.
+   >= 60 tok/s is NOT met at 64K and beyond.

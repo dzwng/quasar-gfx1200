@@ -5,6 +5,7 @@
 //   kernel_bench [iters]
 #include <hip/hip_runtime.h>
 
+#include <chrono>
 #include <cstdio>
 #include <functional>
 #include <random>
@@ -284,6 +285,152 @@ void bench_hc(int iters) {
   }
 }
 
+// Phase 5: verify-row kernels (M = 1..8) Phase-4 vs Phase-5, the engine's call form (precomputed silu for M > 1)
+void bench_verify(int iters) {
+  const int C = 32;
+  std::vector<bf16*> up(C);
+  for (int c = 0; c < C; ++c) {
+    up[c] = dalloc<bf16>(size_t(kWidth) * kHcLow);
+    fill_bf16(up[c], size_t(kWidth) * kHcLow);
+  }
+  float* n = dalloc<float>(8 * kWidth);
+  fill_f32(n, 8 * kWidth);
+  float* dd = dalloc<float>(8 * 264);
+  fill_f32(dd, 8 * 264);
+  float* act = dalloc<float>(8 * kHcLow);
+  float* mixed = dalloc<float>(8 * kHidden);
+  float* injo = dalloc<float>(32);
+  const int Cg = 16;
+  float* Sst = dalloc<float>(size_t(Cg) * kGdnVH * kGdnDK * kGdnDV);
+  fill_f32(Sst, size_t(Cg) * kGdnVH * kGdnDK * kGdnDV, 0.05f);
+  const int ldp = kGdnQkv + kGdnZ + 2 * kGdnVH;
+  float* P = dalloc<float>(size_t(8) * ldp);
+  fill_f32(P, size_t(8) * ldp);
+  float* Cb = dalloc<float>(size_t(8) * kGdnQkv);
+  fill_f32(Cb, size_t(8) * kGdnQkv);
+  float* Y = dalloc<float>(size_t(8) * kGdnZ);
+  bf16* w = dalloc<bf16>(kGdnQkv * 4 + 256);
+  fill_bf16(w, kGdnQkv * 4 + 256, 0.3f);
+  for (int M = 1; M <= 8; ++M) {
+    double hc[2], gd[2];
+    for (int v = 0; v < 2; ++v) {
+      k::set_hc_verify(v == 1);
+      k::set_gdn_verify(v == 1);
+      k::set_gdn_verify_min(1);
+      hc[v] = time_us(iters, C, [&](int c) {
+        k::hc_up_mix(dd, 264, up[c], n, kWidth, mixed, kHidden, injo, M, S, M > 1 ? act : nullptr);
+      });
+      gd[v] = time_us(iters, Cg, [&](int c) {
+        k::gdn_recurrent(Cb, P, ldp, Sst + size_t(c) * kGdnVH * kGdnDK * kGdnDV, w, w + 32, w + 64, Y, M, S);
+      });
+    }
+    std::printf("verify kernels M=%d: hc_up_mix P4 %.2f us -> P5 %.2f us | gdn_rec P4 %.2f us -> P5 %.2f us\n", M,
+                hc[0], hc[1], gd[0], gd[1]);
+  }
+  k::set_hc_verify(true);
+  k::set_gdn_verify(true);
+  k::set_gdn_verify_min(1);
+}
+
+// Phase 5 hipGraph experiment (attempt 1): the per-token kernel sequence of one GDN layer between two MoE host
+// syncs at M = 1 (attention HC, GDN, MLP HC, router + shared expert: 15 kernels with the model's shapes), launched
+// directly vs replayed from a captured graph. The engine waits for the router ids once per layer, so the stream
+// drains every layer: the "sync" columns end each sequence with hipStreamSynchronize (the engine's real pattern),
+// the "queued" columns launch 40 sequences back to back.
+void bench_graph(int iters) {
+  const int ldp = kGdnQkv + kGdnZ + 2 * kGdnVH, ldrt = 1284;
+  auto bw = [&](size_t n) {
+    bf16* w = dalloc<bf16>(n);
+    fill_bf16(w, n);
+    return w;
+  };
+  bf16 *nw = bw(kWidth), *hdown = bw(size_t(264) * kWidth), *hup = bw(size_t(kWidth) * kHcLow);
+  bf16 *qkv = bw(size_t(kGdnQkv) * kHidden), *z = bw(size_t(kGdnZ) * kHidden), *ab = bw(size_t(2 * kGdnVH) * kHidden);
+  bf16 *cw = bw(size_t(kGdnQkv) * 4), *misc = bw(1024), *out = bw(size_t(kHidden) * kGdnZ);
+  bf16 *rt = bw(size_t(kExperts + 2 * kSharedInter + 1) * kHidden), *shd = bw(size_t(kHidden) * kSharedInter);
+  float *x = dalloc<float>(kWidth), *n = dalloc<float>(kWidth), *dd = dalloc<float>(264), *mixed = dalloc<float>(kHidden);
+  float *inj = dalloc<float>(8), *P = dalloc<float>(ldp), *C = dalloc<float>(kGdnQkv), *Y = dalloc<float>(kGdnZ);
+  float *o = dalloc<float>(kHidden), *Rt = dalloc<float>(ldrt), *shh = dalloc<float>(kSharedInter);
+  float *sh = dalloc<float>(kHidden), *wd = dalloc<float>(8), *swd = dalloc<float>(8);
+  float *St = dalloc<float>(size_t(kGdnVH) * kGdnDK * kGdnDV), *cs = dalloc<float>(size_t(kGdnQkv) * 3);
+  int *ids = dalloc<int>(8), *sid = dalloc<int>(8);
+  fill_f32(x, kWidth);
+  fill_f32(P, ldp);
+  fill_f32(o, kHidden);
+  fill_f32(St, size_t(kGdnVH) * kGdnDK * kGdnDV, 0.01f);
+  auto hc = [&]() {
+    k::Gemv g;
+    g.K = kWidth; g.X = n; g.ldx = kWidth;
+    g.add(hdown, dd, kHcLow, 264);
+    g.add(hdown + size_t(kHcLow) * kWidth, dd + kHcLow, kHc, 264);
+    k::gemv(g, 1, S);
+    k::hc_up_mix(dd, 264, hup, n, kWidth, mixed, kHidden, inj, 1, S);
+  };
+  auto seq = [&]() {
+    k::add_norm(x, kWidth, o, kHidden, inj, kHc, nw, n, kWidth, kHc, true, 1, S);
+    hc();
+    k::Gemv g;
+    g.K = kHidden; g.X = mixed; g.ldx = kHidden;
+    g.add(qkv, P, kGdnQkv, ldp);
+    g.add(z, P + kGdnQkv, kGdnZ, ldp);
+    g.add(ab, P + kGdnQkv + kGdnZ, 2 * kGdnVH, ldp);
+    k::gemv(g, 1, S);
+    k::gdn_conv(P, ldp, cs, cw, C, 1, S);
+    k::gdn_recurrent(C, P, ldp, St, misc, misc + 32, misc + 64, Y, 1, S);
+    k::Gemv go;
+    go.K = kGdnZ; go.X = Y; go.ldx = kGdnZ;
+    go.add(out, o, kHidden, kHidden);
+    k::gemv(go, 1, S);
+    k::add_norm(x, kWidth, o, kHidden, inj, kHc, nw, n, kWidth, kHc, true, 1, S);
+    hc();
+    k::Gemv gr;
+    gr.K = kHidden; gr.X = mixed; gr.ldx = kHidden;
+    gr.add(rt, Rt, kExperts + 2 * kSharedInter + 1, ldrt);
+    k::gemv(gr, 1, S);
+    k::router_topk(Rt, ldrt, 1, ids, wd, sid, swd, S);
+    k::silu_mul(Rt + kExperts, ldrt, Rt + kExperts + kSharedInter, ldrt, shh, kSharedInter, 1, S);
+    k::Gemv gs;
+    gs.K = kSharedInter; gs.X = shh; gs.ldx = kSharedInter;
+    gs.add(shd, sh, kHidden, kHidden);
+    k::gemv(gs, 1, S);
+  };
+  hipGraph_t g = nullptr;
+  hipGraphExec_t ge = nullptr;
+  HIP_CHECK(hipStreamBeginCapture(S, hipStreamCaptureModeGlobal));
+  seq();
+  HIP_CHECK(hipStreamEndCapture(S, &g));
+  size_t nn = 0;
+  HIP_CHECK(hipGraphGetNodes(g, nullptr, &nn));
+  HIP_CHECK(hipGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+  for (int w = 0; w < 20; ++w) { seq(); HIP_CHECK(hipGraphLaunch(ge, S)); }
+  HIP_CHECK(hipStreamSynchronize(S));
+  const int reps = std::max(200, iters * 8);
+  auto wall = [&](const std::function<void()>& f, bool sync_each) {
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int r = 0; r < reps; ++r) {
+      f();
+      if (sync_each) HIP_CHECK(hipStreamSynchronize(S));
+    }
+    HIP_CHECK(hipStreamSynchronize(S));
+    return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
+  };
+  double d_sync = 0, g_sync = 0, d_q = 0, g_q = 0;
+  for (int round = 0; round < 3; ++round) {  // interleaved rounds, best of 3
+    const double a = wall(seq, true), b = wall([&]() { HIP_CHECK(hipGraphLaunch(ge, S)); }, true);
+    const double c = wall(seq, false), d = wall([&]() { HIP_CHECK(hipGraphLaunch(ge, S)); }, false);
+    d_sync = round ? std::min(d_sync, a) : a;
+    g_sync = round ? std::min(g_sync, b) : b;
+    d_q = round ? std::min(d_q, c) : c;
+    g_q = round ? std::min(g_q, d) : d;
+  }
+  std::printf("hipGraph: %zu kernel nodes per GDN-layer segment (M=1) | per segment with a host sync after it (engine "
+              "pattern): direct %.2f us, graph %.2f us (%+.2f us) | queued back to back: direct %.2f us, graph %.2f us "
+              "(%+.2f us) | x 40 layers per token: %+.3f ms (sync pattern)\n",
+              nn, d_sync, g_sync, g_sync - d_sync, d_q, g_q, g_q - d_q, 40 * (g_sync - d_sync) / 1000.0);
+  HIP_CHECK(hipGraphExecDestroy(ge));
+  HIP_CHECK(hipGraphDestroy(g));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -291,6 +438,14 @@ int main(int argc, char** argv) {
   HIP_CHECK(hipSetDevice(0));
   HIP_CHECK(hipStreamCreate(&S));
   std::printf("kernel_bench: %d iterations per case, weights rotated over >= 512 MiB\n", iters);
+  if (argc > 2 && std::string(argv[2]) == "graph") {
+    bench_graph(iters);
+    return 0;
+  }
+  if (argc > 2 && std::string(argv[2]) == "verify") {
+    bench_verify(iters);
+    return 0;
+  }
   bench_gemv("gemv GDN in_proj (12352x2048)", {kGdnQkv, kGdnZ, kGdnVH, kGdnVH}, kHidden, iters);
   bench_gemv("gemv GDN out_proj (2048x4096)", {kHidden}, kGdnZ, iters);
   bench_gemv("gemv QSA q|k|v|idx (9856x2048)", {2 * kQH * kHd, kKvH * kHd, kKvH * kHd, (kIdxH + 1) * kIdxD}, kHidden,

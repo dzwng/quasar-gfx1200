@@ -24,6 +24,18 @@ __device__ __forceinline__ float rope_at(const float* v, int d, int pos) {
   return d < kRot / 2 ? v[d] * c + (-v[d + kRot / 2]) * s : v[d] * c + v[d - kRot / 2] * s;
 }
 
+// Phase 5: the same with the frontier's multimodal positions (QsaFrontier::rpos); identical to rope_at when unset
+__device__ __forceinline__ float rope_at_f(const float* v, int d, int pos, const QsaFrontier& fr) {
+  if (!fr.rpos) return rope_at(v, d, pos);
+  if (d >= kRot) return v[d];
+  const int f = d % (kRot / 2);
+  const int ax = (f % 3 == 1) ? 1 : (f % 3 == 2 && f < 30) ? 2 : 0;
+  const int p = pos < fr.rpos_n ? fr.rpos[3 * pos + ax] : pos + fr.rpos_delta;
+  float c, s;
+  rope_cs(p, c_inv_freq[f], c, s);
+  return d < kRot / 2 ? v[d] * c + (-v[d + kRot / 2]) * s : v[d] * c + v[d - kRot / 2] * s;
+}
+
 // ------------------------------------------------------------------ GDN
 constexpr int kLdpQkv = 0, kLdpZ = kGdnQkv, kLdpB = kGdnQkv + kGdnZ, kLdpA = kLdpB + kGdnVH;
 
@@ -103,6 +115,88 @@ __global__ __launch_bounds__(128) void gdn_rec_k(const float* __restrict__ C, co
   for (int i = 0; i < kGdnDK; ++i) Sho[i * kGdnDV + j] = s[i];
 }
 
+// Phase 5, verify rows (M >= 2): block per value head, 1024 threads = (value dim j = t & 127, key residue
+// r = t >> 7); thread (j, r) holds S[h][r + 8u][j], u = 0..15 (coalesced loads: a wave reads 32 consecutive j).
+// Per element the arithmetic is gdn_rec_k's: thread (j, r) runs gdn_rec_k's acc[r] chain (i = r, r + 8, .. in
+// order, mul then add), the 8 partials are combined in sum8's tree, the q/k l2-norm and the gated-norm sums use
+// block_sum<4>'s tree over the same lanes. So the result is bit-identical to gdn_rec_k for every M
+// (kernel_tests: test_gdn_verify); per row each thread does 32 FMA-steps instead of 256.
+__global__ __launch_bounds__(1024) void gdn_rec_v_k(const float* __restrict__ C, const float* __restrict__ P, int ldp,
+                                                    const float* S, float* S_out, const uint16_t* __restrict__ A_log,
+                                                    const uint16_t* __restrict__ dt_bias,
+                                                    const uint16_t* __restrict__ norm_w, float* __restrict__ Y, int M) {
+  __shared__ float qs[kGdnDK], ks[kGdnDK], p1[8][kGdnDV], p2[8][kGdnDV], red[8], red2[4];
+  const int t = threadIdx.x, j = t & (kGdnDV - 1), r = t >> 7, lane = t & 31;
+  const int h = blockIdx.x, kh = h / (kGdnVH / kGdnKH);
+  const float* Sh = S + size_t(h) * kGdnDK * kGdnDV;
+  float* Sho = S_out + size_t(h) * kGdnDK * kGdnDV;
+  float s[16];
+#pragma unroll
+  for (int u = 0; u < 16; ++u) s[u] = Sh[(r + 8 * u) * kGdnDV + j];
+  const float Aexp = expf(bf2f(A_log[h]));
+  const float dtb = bf2f(dt_bias[h]);
+  const float wn = bf2f(norm_w[j]);
+  for (int m = 0; m < M; ++m) {
+    const float* c = C + size_t(m) * kGdnQkv;
+    const float* p = P + size_t(m) * ldp;
+    // q (threads 0..127) and k (threads 128..255): squared norms with block_sum<4>'s lane mapping and tree
+    float x = 0.f;
+    if (t < 2 * kGdnDK) {
+      x = t < kGdnDK ? c[kh * kGdnDK + t] : c[kGdnKH * kGdnDK + kh * kGdnDK + (t - kGdnDK)];
+      const float ws = wave_sum(x * x);
+      if (lane == 0) red[t >> 5] = ws;
+    }
+    __syncthreads();
+    if (t < kGdnDK) {
+      const float qss = (red[0] + red[1]) + (red[2] + red[3]);
+      qs[t] = (x * (1.0f / sqrtf(qss + 1e-6f))) / 11.313708498984761f;
+    } else if (t < 2 * kGdnDK) {
+      const float kss = (red[4] + red[5]) + (red[6] + red[7]);
+      ks[t - kGdnDK] = x * (1.0f / sqrtf(kss + 1e-6f));
+    }
+    __syncthreads();
+    const float beta = sigmoidf_(p[kLdpB + h]);
+    const float xa = p[kLdpA + h] + dtb;
+    const float sp = xa > 20.f ? xa : log1pf(expf(xa));
+    const float decay = expf(-Aexp * sp);
+    float acc = 0.f;
+#pragma unroll
+    for (int u = 0; u < 16; ++u) {
+      s[u] = s[u] * decay;
+      acc = acc + s[u] * ks[r + 8 * u];
+    }
+    p1[r][j] = acc;
+    __syncthreads();
+    const float kv_mem = ((p1[0][j] + p1[1][j]) + (p1[2][j] + p1[3][j])) + ((p1[4][j] + p1[5][j]) + (p1[6][j] + p1[7][j]));
+    const float v = c[2 * kGdnKH * kGdnDK + h * kGdnDV + j];
+    const float delta = (v - kv_mem) * beta;
+    acc = 0.f;
+#pragma unroll
+    for (int u = 0; u < 16; ++u) {
+      s[u] = s[u] + ks[r + 8 * u] * delta;
+      acc = acc + s[u] * qs[r + 8 * u];
+    }
+    p2[r][j] = acc;
+    __syncthreads();
+    float core = 0.f;
+    if (t < kGdnDV) {
+      core = ((p2[0][j] + p2[1][j]) + (p2[2][j] + p2[3][j])) + ((p2[4][j] + p2[5][j]) + (p2[6][j] + p2[7][j]));
+      const float ws = wave_sum(core * core);
+      if (lane == 0) red2[t >> 5] = ws;
+    }
+    __syncthreads();
+    if (t < kGdnDV) {
+      const float css = (red2[0] + red2[1]) + (red2[2] + red2[3]);
+      const float rr = 1.0f / sqrtf(css / float(kGdnDV) + kEps);
+      const float z = p[kLdpZ + h * kGdnDV + j];
+      Y[size_t(m) * kGdnZ + h * kGdnDV + j] = (wn * (core * rr)) * sigmoidf_(z);
+    }
+    __syncthreads();  // qs / ks / p1 / p2 / red of this row are consumed before the next row overwrites them
+  }
+#pragma unroll
+  for (int u = 0; u < 16; ++u) Sho[(r + 8 * u) * kGdnDV + j] = s[u];
+}
+
 // ------------------------------------------------------------------ QSA prep
 constexpr int kLdpQ = 0, kLdpK = 2 * kQH * kHd, kLdpV = kLdpK + kKvH * kHd, kLdpIdx = kLdpV + kKvH * kHd;
 
@@ -128,7 +222,7 @@ __global__ __launch_bounds__(256) void qsa_prep_k(const float* __restrict__ P, i
     const float ss = block_sum<8>(x * x, red);
     v[t] = (x * (1.0f / sqrtf(ss / float(kHd) + kEps))) * (1.0f + bf2f(qn[t]));
     __syncthreads();
-    q[(size_t(m) * kQH + b) * kHd + t] = rope_at(v, t, pos);
+    q[(size_t(m) * kQH + b) * kHd + t] = rope_at_f(v, t, pos, f);
   } else if (b < kQH + kKvH) {
     const int g = b - kQH;
     const float x = p[kLdpK + g * kHd + t];
@@ -136,7 +230,7 @@ __global__ __launch_bounds__(256) void qsa_prep_k(const float* __restrict__ P, i
     v[t] = (x * (1.0f / sqrtf(ss / float(kHd) + kEps))) * (1.0f + bf2f(kn[t]));
     __syncthreads();
     uint8_t* unit = f.units + size_t((pos >> 2) & (f.fcap_units - 1)) * kUnitBytes;
-    unit_k(unit, pos & 3, g)[t] = f2bf(rope_at(v, t, pos));
+    unit_k(unit, pos & 3, g)[t] = f2bf(rope_at_f(v, t, pos, f));
     unit_v(unit, pos & 3, g)[t] = f2bf(p[kLdpV + g * kHd + t]);
   } else if (b < kQH + kKvH + kIdxH) {
     const int hq = b - kQH - kKvH;
@@ -144,7 +238,7 @@ __global__ __launch_bounds__(256) void qsa_prep_k(const float* __restrict__ P, i
     const float ss = block_sum<8>(x * x, red);
     if (t < kIdxD) v[t] = (x * (1.0f / sqrtf(ss / float(kIdxD) + kEps))) * (1.0f + bf2f(qln[t]));
     __syncthreads();
-    if (t < kIdxD) iq[(size_t(m) * kIdxH + hq) * kIdxD + t] = rope_at(v, t, pos);
+    if (t < kIdxD) iq[(size_t(m) * kIdxH + hq) * kIdxD + t] = rope_at_f(v, t, pos, f);
   } else {
     if (t < kIdxD)
       f.rawk[size_t(pos & (f.fcap_units * 4 - 1)) * kIdxD + t] = f2bf(p[kLdpIdx + kIdxH * kIdxD + t]);
@@ -165,7 +259,7 @@ __global__ __launch_bounds__(128) void idx_blockkey_k(const uint16_t* __restrict
   const float ss = block_sum<4>(pooled * pooled, red);
   v[t] = (pooled * (1.0f / sqrtf(ss / float(kIdxD) + kEps))) * (1.0f + bf2f(kln[t]));
   __syncthreads();
-  f.bk[size_t(b & (f.fcap_units - 1)) * kIdxD + t] = f2bf(rope_at(v, t, 4 * b));
+  f.bk[size_t(b & (f.fcap_units - 1)) * kIdxD + t] = f2bf(rope_at_f(v, t, 4 * b, f));
 }
 
 // grid (cdiv(nbmax, 256), cdiv(M, 8)); thread -> block b, up to 8 query rows per block sharing the key load.
@@ -454,6 +548,10 @@ __global__ void scatter_ints_k(int* base, IntScatter sc, int n) {
 }  // namespace
 
 // ================================================================== launchers
+bool g_gdn_verify_off = false;
+int g_gdn_verify_min = 1;  // faster at M = 1 too (kernel_bench verify: 21.5 -> 16.6 us), bit-identical
+void set_gdn_verify_min(int m) { g_gdn_verify_min = m; }
+void set_gdn_verify(bool on) { g_gdn_verify_off = !on; }
 void set_rope_inv_freq(const float* inv32) {
   HIP_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(c_inv_freq), inv32, sizeof(float) * (kRot / 2)));
 }
@@ -463,7 +561,10 @@ void gdn_conv(const float* P, int ldp, float* state, const bf16* w, float* C, in
 }
 void gdn_recurrent(const float* C, const float* P, int ldp, float* S, const bf16* A_log, const bf16* dt_bias,
                    const bf16* norm_w, float* Y, int M, hipStream_t s, float* S_out) {
-  gdn_rec_k<<<kGdnVH, kGdnDV, 0, s>>>(C, P, ldp, S, S_out ? S_out : S, A_log, dt_bias, norm_w, Y, M);
+  if (M >= g_gdn_verify_min && !g_gdn_verify_off)
+    gdn_rec_v_k<<<kGdnVH, 1024, 0, s>>>(C, P, ldp, S, S_out ? S_out : S, A_log, dt_bias, norm_w, Y, M);
+  else
+    gdn_rec_k<<<kGdnVH, kGdnDV, 0, s>>>(C, P, ldp, S, S_out ? S_out : S, A_log, dt_bias, norm_w, Y, M);
 }
 void qsa_prep(const float* P, int ldp, const bf16* q_norm, const bf16* k_norm, const bf16* idx_qln, int pos0, int M,
               float* q, float* gate, float* iq, QsaFrontier f, hipStream_t s) {

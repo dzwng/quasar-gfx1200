@@ -277,11 +277,81 @@ __global__ __launch_bounds__(256) void hc_up_mix_pre_k(const float* __restrict__
   }
 }
 
+// Phase 5, verify rows (2 <= M <= 8): the same mixer with every row of the tile in flight at once. The previous
+// row loop (hc_up_mix_pre_k<8>) serialised load -> FMA -> wave reduction -> lane-0 epilogue per row. Here the
+// per-(row, stream) FMA chains are exactly fma8_bf16 + sum4 as before, the 4 x 8 wave reductions are wave_sum_n
+// (each value reduced in wave_sum's fixed order), and lane m does row m's epilogue with the same expression:
+// bit-identical to hc_up_mix_pre_k / hc_up_mix_k (kernel_tests: test_hc_verify).
+__global__ __launch_bounds__(256) void hc_up_mix_v_k(const float* __restrict__ dd, int lddd,
+                                                     const float* __restrict__ A, const uint16_t* __restrict__ up,
+                                                     const float* __restrict__ n, int ldn, float* __restrict__ mixed,
+                                                     int ldmix, float* __restrict__ inj_out, int M) {
+  const int w = wave_id(), lane = threadIdx.x & 31;
+  const int i = blockIdx.x * 8 + w;
+  uint4 wv[kHc];
+#pragma unroll
+  for (int s = 0; s < kHc; ++s)
+    wv[s] = *reinterpret_cast<const uint4*>(up + size_t(s * kHidden + i) * kHcLow + 8 * lane);
+  float t[8 * kHc];
+#pragma unroll
+  for (int m = 0; m < 8; ++m) {
+    if (m < M) {
+      const float4 a0 = *reinterpret_cast<const float4*>(A + size_t(m) * kHcLow + 8 * lane);
+      const float4 a1 = *reinterpret_cast<const float4*>(A + size_t(m) * kHcLow + 8 * lane + 4);
+#pragma unroll
+      for (int s = 0; s < kHc; ++s) {
+        float acc[4] = {0.f, 0.f, 0.f, 0.f};
+        fma8_bf16(wv[s], a0, a1, acc);
+        t[m * kHc + s] = sum4(acc);
+      }
+    } else {
+#pragma unroll
+      for (int s = 0; s < kHc; ++s) t[m * kHc + s] = 0.f;
+    }
+  }
+  wave_sum_n<8 * kHc>(t);
+  if (lane < M) {
+    float t0 = 0.f, t1 = 0.f, t2 = 0.f, t3 = 0.f;
+#pragma unroll
+    for (int m = 0; m < 8; ++m)
+      if (m == lane) {
+        t0 = t[m * kHc + 0];
+        t1 = t[m * kHc + 1];
+        t2 = t[m * kHc + 2];
+        t3 = t[m * kHc + 3];
+      }
+    const int m = lane;
+    const float* nr = n + size_t(m) * ldn;
+    float s = sigmoidf_(t0) * nr[i];
+    s = s + sigmoidf_(t1) * nr[kHidden + i];
+    s = s + sigmoidf_(t2) * nr[2 * kHidden + i];
+    s = s + sigmoidf_(t3) * nr[3 * kHidden + i];
+    mixed[size_t(m) * ldmix + i] = s / float(kHc);
+  }
+  if (inj_out && blockIdx.x == 0 && threadIdx.x < kHc)
+    for (int m = 0; m < M; ++m)
+      inj_out[m * kHc + threadIdx.x] = 2.0f * sigmoidf_(dd[size_t(m) * lddd + kHcLow + threadIdx.x] / float(kHc));
+}
+bool g_hc_verify_off = false;
+
 __global__ void embed_rows_k(const uint16_t* __restrict__ rows, float* __restrict__ x) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x, m = blockIdx.y;
   const float v = bf2f(rows[size_t(m) * kHidden + i]);
 #pragma unroll
   for (int s = 0; s < kHc; ++s) x[size_t(m) * kWidth + s * kHidden + i] = v;
+}
+
+__global__ void inject_rows_k(const int* __restrict__ map, int map_n, const float* __restrict__ rows, int p0,
+                              float* __restrict__ x) {
+  const int m = blockIdx.x, pos = p0 + m;
+  if (pos >= map_n) return;
+  const int r = map[pos];
+  if (r < 0) return;
+  for (int i = threadIdx.x; i < kHidden; i += blockDim.x) {
+    const float v = rows[size_t(r) * kHidden + i];
+#pragma unroll
+    for (int s = 0; s < kHc; ++s) x[size_t(m) * kWidth + s * kHidden + i] = v;
+  }
 }
 
 // ------------------------------------------------------------------ router
@@ -467,6 +537,7 @@ void gemv(const Gemv& g, int M, hipStream_t s) {
   }
 }
 void set_gemm_tile(bool on) { g_gemm_tile_off = !on; }
+void set_hc_verify(bool on) { g_hc_verify_off = !on; }
 
 void add_norm(float* x, int ldx, const float* out, int ldo, const float* inj, int ldinj, const bf16* w, float* n,
               int ldn, int groups, bool zc, int M, hipStream_t s) {
@@ -481,6 +552,8 @@ void hc_up_mix(const float* dd, int lddd, const bf16* up, const float* n, int ld
     if (M > 8)
       hc_up_mix_pre_k<16><<<dim3(kHidden / 8, cdiv(M, 16)), 256, 0, s>>>(dd, lddd, act, up, n, ldn, mixed, ldmix,
                                                                            inj_out, M);
+    else if (!g_hc_verify_off)
+      hc_up_mix_v_k<<<dim3(kHidden / 8, 1), 256, 0, s>>>(dd, lddd, act, up, n, ldn, mixed, ldmix, inj_out, M);
     else
       hc_up_mix_pre_k<8><<<dim3(kHidden / 8, 1), 256, 0, s>>>(dd, lddd, act, up, n, ldn, mixed, ldmix, inj_out, M);
     return;
@@ -490,6 +563,9 @@ void hc_up_mix(const float* dd, int lddd, const bf16* up, const float* n, int ld
 }
 void embed_rows(const bf16* rows, float* x, int M, hipStream_t s) {
   embed_rows_k<<<dim3(kHidden / 256, M), 256, 0, s>>>(rows, x);
+}
+void inject_rows(const int* map, int map_n, const float* rows, int p0, float* x, int M, hipStream_t s) {
+  if (map && p0 < map_n) inject_rows_k<<<M, 256, 0, s>>>(map, map_n, rows, p0, x);
 }
 void router_topk(const float* L, int ldl, int M, int* ids, float* w, int* sid, float* sw, hipStream_t s) {
   router_topk_k<<<M, kExperts, 0, s>>>(L, ldl, ids, w, sid, sw);

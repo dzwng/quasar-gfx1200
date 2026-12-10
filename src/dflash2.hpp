@@ -22,6 +22,9 @@ class Dflash2 : public Drafter {
   void prefill_chunk(Engine& e, const int* prompt, int n_prompt, int p0, int M) override;
   void step(Engine& e, int p0, int a, const int* toks, int anchor, int k, int* out) override;
   int max_drafts() const override { return kBlock - 1; }
+  size_t state_bytes() const override { return size_t(2) * kLayers * kRing * 256 * 2; }
+  void save_state(uint8_t* host) override;
+  void load_state(const uint8_t* host) override;
   size_t vram_bytes() const override { return vram_; }
   std::string describe() const override;
 

@@ -159,6 +159,10 @@ class Engine {
   // device buffer [M][5][2048] = [M][10240] FP32, valid until the next forward. M <= 8, or any M (prefill
   // chunks) when EngineConfig::spec is set.
   void set_taps(bool on) { taps_on_ = on; }
+  // Phase 5 vision sidecar input (uploaded once, before the prompt): rows[r] (FP32, 2048) replace the embedding of
+  // the prompt position p with map[p] = r; rope positions pos3[3 p ..] for p < pos3.size() / 3, then p + delta.
+  void set_multimodal(const std::vector<int>& map, const std::vector<float>& rows, const std::vector<int>& pos3,
+                      int delta);
   const float* taps_device() const { return taps_dev_; }
   void copy_taps(float* host, int M) const;  // [M][5][2048]
 
@@ -181,6 +185,17 @@ class Engine {
   int max_rows() const { return R_; }
 
   void dump_state(const std::string& path);  // all state, binary (for bitwise comparisons)
+
+  // ---- Phase 5 prefix bank (src/prefix_bank.*). The complete engine state at a committed position n
+  // (n_commit == n_total) is: token history [0, n) (the PLE n-gram context), the FP32 GDN states, GDN conv states
+  // and PLE conv state, and per QSA layer the committed KV units + indexer block keys + the partial block (frontier
+  // unit and raw indexer keys of its n % 4 tokens). Import is only valid into a fresh engine (nothing forwarded).
+  static size_t state_bytes();
+  void export_states(uint8_t* host);
+  void import_states(const uint8_t* host);
+  KvStore& kv_store() { return *kv_; }
+  void import_finish(const int* toks, int n);  // token history + KV length (after the KV/state imports)
+  const std::vector<int>& history() const { return hist_; }
   void record_decisions(bool on) { rec_ = on; }
   const std::vector<PosDecisions>& decisions() const { return dec_; }
   void write_decisions(const std::string& path) const;
@@ -239,6 +254,9 @@ class Engine {
   bf16* embed_rows_dev_ = nullptr;
   float* taps_dev_ = nullptr;
   bool taps_on_ = false;
+  int *mm_map_ = nullptr, *mm_pos_ = nullptr;
+  float* mm_rows_ = nullptr;
+  int mm_map_n_ = 0, mm_pos_n_ = 0, mm_delta_ = 0;
 
   // host pinned
   float* logits_host_ = nullptr;

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <sstream>
 #include <unordered_map>
@@ -52,7 +53,9 @@ KvStore::KvStore(const KvConfig& c, DeviceArena& arena, hipStream_t s) : c_(c), 
     return;
   }
   // ---- tier 1
-  hot_units_ = std::max<int64_t>(1, c_.hot_units);
+  // Phase 5: never more hot units than the context can hold (--max-ctx 4096 needs 80 MiB, not the default 768 MiB;
+  // the VRAM goes to expert slots). Placement only: paged results are bit-identical for any tier sizes.
+  hot_units_ = std::max<int64_t>(1, std::min<int64_t>(c_.hot_units, nkeys));
   hot_ = arena.alloc_n<uint8_t>(size_t(hot_units_) * kUnitBytes, "kv_hot");
   hot_slot_dev_ = arena.alloc_n<int>(size_t(nkeys), "kv_hot_table");
   HIP_CHECK(hipMemset(hot_slot_dev_, 0, size_t(nkeys) * 4));
@@ -424,6 +427,128 @@ void KvStore::read_frontier_rawk(int qi, int pos, uint8_t* dst) {
   HIP_CHECK(hipStreamSynchronize(s_));
   HIP_CHECK(hipMemcpy(dst, fr_rawk_ + (size_t(qi) * c_.frontier_tokens + (pos & (c_.frontier_tokens - 1))) * kIdxD,
                       kIdxD * 2, hipMemcpyDeviceToHost));
+}
+
+// ============================================================ Phase 5: prefix bank export / import
+void KvStore::export_committed(int qi, int b0, int n, uint8_t* units, uint8_t* bkeys) {
+  if (b0 < 0 || n < 0 || b0 + n > nb_commit()) fail("export_committed: blocks not committed");
+  HIP_CHECK(hipStreamSynchronize(s_));
+  async_pending_ = false;
+  if (n == 0) return;
+  HIP_CHECK(hipMemcpy(bkeys, bk_ + (size_t(qi) * max_blocks_ + b0) * kIdxD, size_t(n) * kIdxD * 2,
+                      hipMemcpyDeviceToHost));
+  if (!c_.paged) {
+    HIP_CHECK(hipMemcpy(units, flat_ + (size_t(qi) * max_blocks_ + b0) * kUnitBytes, size_t(n) * kUnitBytes,
+                        hipMemcpyDeviceToHost));
+    return;
+  }
+  std::vector<BlockFile::Op> ops;
+  for (int i = 0; i < n; ++i) {
+    const int64_t kk = key(qi, b0 + i);
+    uint8_t* dst = units + size_t(i) * kUnitBytes;
+    const int ws = warm_of_[size_t(kk)];
+    if (ws >= 0) {
+      std::memcpy(dst, warm_ptr(ws), kUnitBytes);
+    } else {
+      if (!persisted_[size_t(kk)] || !cold_) fail("KV block missing from every tier (bug)");
+      ops.push_back(BlockFile::Op{uint64_t(kk) * kUnitBytes, dst, uint32_t(kUnitBytes), false});
+      if (ops.size() == 256) {
+        cold_->run(ops.data(), int(ops.size()));
+        ops.clear();
+      }
+    }
+  }
+  if (!ops.empty()) cold_->run(ops.data(), int(ops.size()));
+}
+
+void KvStore::export_tail(int qi, uint8_t* unit, uint8_t* rawk) {
+  HIP_CHECK(hipStreamSynchronize(s_));
+  async_pending_ = false;
+  const int nbc = nb_commit(), t = n_commit_ % 4;
+  if (n_total_ != n_commit_) fail("export_tail: uncommitted tokens present");
+  if (t == 0) return;
+  HIP_CHECK(hipMemcpy(unit, fr_unit(qi, nbc), kUnitBytes, hipMemcpyDeviceToHost));
+  for (int j = 0; j < t; ++j) {
+    const int pos = nbc * 4 + j;
+    HIP_CHECK(hipMemcpy(rawk + size_t(j) * kIdxD * 2,
+                        fr_rawk_ + (size_t(qi) * c_.frontier_tokens + (pos & (c_.frontier_tokens - 1))) * kIdxD,
+                        kIdxD * 2, hipMemcpyDeviceToHost));
+  }
+}
+
+void KvStore::import_committed(int qi, int b0, int n, const uint8_t* units, const uint8_t* bkeys, int len_final) {
+  if (n_total_ != 0 || n_commit_ != 0) fail("import_committed: the store is not empty");
+  if (b0 < 0 || n < 0 || b0 + n > len_final / 4 || len_final > c_.max_ctx) fail("import_committed: bad block range");
+  if (n == 0) return;
+  HIP_CHECK(hipStreamSynchronize(s_));
+  async_pending_ = false;
+  HIP_CHECK(hipMemcpy(bk_ + (size_t(qi) * max_blocks_ + b0) * kIdxD, bkeys, size_t(n) * kIdxD * 2,
+                      hipMemcpyHostToDevice));
+  if (!c_.paged) {
+    HIP_CHECK(hipMemcpy(flat_ + (size_t(qi) * max_blocks_ + b0) * kUnitBytes, units, size_t(n) * kUnitBytes,
+                        hipMemcpyHostToDevice));
+    return;
+  }
+  // tier 2 (tier 3 once tier 2 is full: warm_place persists its LRU victim first), then tier 1 for the blocks that
+  // are among the most recent hot_units / 10 of their layer (placement only: tier 1 is a pure cache)
+  const int nb_final = len_final / 4;
+  const int64_t hot_from = int64_t(nb_final) - std::max<int64_t>(1, hot_units_ / kNumQsa);
+  k::UnitCopy uc;
+  int nc = 0;
+  auto flush = [&]() {
+    if (!nc) return;
+    k::copy_units(uc, nc, s_);
+    cnt_.bytes_d2d += size_t(nc) * kUnitBytes;
+    nc = 0;
+    HIP_CHECK(hipStreamSynchronize(s_));  // the copies read warm slots that a later warm_place may recycle
+    ++epoch_;
+    hot_pinned_ = 0;
+  };
+  for (int i = 0; i < n; ++i) {
+    const int b = b0 + i;
+    const int64_t kk = key(qi, b);
+    if (warm_free_.empty() && warm_alloc_ >= warm_cap_) flush();  // an eviction may follow: no copy in flight
+    const int ws = warm_place(kk);
+    std::memcpy(warm_ptr(ws), units + size_t(i) * kUnitBytes, kUnitBytes);
+    persisted_[size_t(kk)] = 0;
+    ++cnt_.warm_writes;
+    if (b >= hot_from) {
+      if (hot_pinned_ >= hot_units_) flush();
+      const int hs = hot_alloc();
+      hot_key_[size_t(hs)] = kk;
+      hot_of_[size_t(kk)] = hs;
+      hot_count_[size_t(qi)]++;
+      hot_lru_.push_front(hs);
+      hot_pin_[size_t(hs)] = epoch_;
+      ++hot_pinned_;
+      table_updates_.push_back({int(kk), hs});
+      uc.src[nc] = warm_ptr(ws);
+      uc.dst[nc] = hot_ptr(hs);
+      if (++nc == k::kMaxCopyUnits) flush();
+    }
+  }
+  flush();
+  flush_table();
+  HIP_CHECK(hipStreamSynchronize(s_));
+}
+
+void KvStore::import_tail(int qi, int len, const uint8_t* unit, const uint8_t* rawk) {
+  if (n_total_ != 0) fail("import_tail: the store is not empty");
+  const int nb = len / 4, t = len % 4;
+  if (t == 0) return;
+  HIP_CHECK(hipMemcpy(fr_unit(qi, nb), unit, kUnitBytes, hipMemcpyHostToDevice));
+  for (int j = 0; j < t; ++j) {
+    const int pos = nb * 4 + j;
+    HIP_CHECK(hipMemcpy(fr_rawk_ + (size_t(qi) * c_.frontier_tokens + (pos & (c_.frontier_tokens - 1))) * kIdxD,
+                        rawk + size_t(j) * kIdxD * 2, kIdxD * 2, hipMemcpyHostToDevice));
+  }
+}
+
+void KvStore::import_finish(int len) {
+  if (n_total_ != 0) fail("import_finish: the store is not empty");
+  if (len < 0 || len > c_.max_ctx) fail("import_finish: length outside [0, max_ctx]");
+  HIP_CHECK(hipStreamSynchronize(s_));
+  n_total_ = n_commit_ = len;
 }
 
 std::string KvStore::describe() const {

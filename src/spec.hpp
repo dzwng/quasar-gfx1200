@@ -11,6 +11,7 @@
 
 #include "drafter.hpp"
 #include "engine.hpp"
+#include "pld.hpp"
 #include "sampler.hpp"
 
 namespace qsr {
@@ -26,6 +27,10 @@ struct SpecConfig {
   // wrong token, so all 36 (kept, M) pairs occur at all 4 positions mod 4 (a 1-row step after each cycle shifts
   // the alignment). The drafter still runs every step (its state is exercised); its proposals are discarded.
   std::vector<int> oracle;
+  // Phase 5 draft-vocabulary guard: when the model drafter's head is restricted to ids [0, n) (--draft-vocab) and
+  // at least vocab_guard of the last 64 emitted tokens are >= n (other scripts / languages), the head goes back
+  // to the full vocabulary for the rest of the generation. 0 = never.
+  int vocab_guard = 4;
 };
 
 struct SpecStats {
@@ -36,15 +41,24 @@ struct SpecStats {
   uint64_t coverage[kMaxVerify + 1][kMaxVerify + 1][4] = {};  // [rows kept][M][p0 mod 4]
   double vms_by_m[kMaxVerify + 1] = {}, dms_by_k[kMaxVerify] = {};
   uint64_t vn_by_m[kMaxVerify + 1] = {}, dn_by_k[kMaxVerify] = {};
+  // Phase 5: cycle kinds (model drafter / prompt lookup / plain k = 0 step without a drafter)
+  uint64_t model_steps = 0, pld_steps = 0, plain_steps = 0;
+  uint64_t pld_drafted = 0, pld_accepted = 0, pld_emitted = 0, model_emitted = 0;
+  uint64_t pld_hist[kMaxVerify + 1] = {};
+  double pld_ms = 0, model_ms = 0;
+  int draft_vocab_end = 0;  // the drafter's head vocabulary at the end (Phase 5)  // wall ms of the cycles of each kind (draft/absorb + verify + accept)
   int covered() const;
 };
 
 // Generates up to `gen` tokens after the prompt (first_logits = logits of the last prompt row). Every emitted
 // token is pushed to out (and its argmax margin to margins). Stops after a stop token when `stop`.
-void spec_generate(Engine& e, Drafter& d, Sampler& smp, const SpecConfig& sc, const float* first_logits,
-                   int n_prompt, int gen, bool stop, std::vector<int>& out, std::vector<float>& margins,
-                   SpecStats& st);
+// d = model drafter (DFlash2 / MTP) or null; pl = prompt lookup (Phase 5, already reset with the prompt) or null.
+// Every cycle is one verify forward; the drafts come from the lookup (PLD cycle), from the model drafter
+// (optionally extended by the lookup), or there are none (k = 0: a plain decode step in verify mode).
+void spec_generate(Engine& e, Drafter* d, PromptLookup* pl, Sampler& smp, const SpecConfig& sc,
+                   const float* first_logits, int n_prompt, int gen, bool stop, std::vector<int>& out,
+                   std::vector<float>& margins, SpecStats& st);
 
-std::string spec_report(const SpecStats& st);
+std::string spec_report(const SpecStats& st, const PromptLookup* pl = nullptr);
 
 }  // namespace qsr

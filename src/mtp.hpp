@@ -22,6 +22,9 @@ class Mtp : public Drafter {
   void prefill_chunk(Engine& e, const int* prompt, int n_prompt, int p0, int M) override;
   void step(Engine& e, int p0, int a, const int* toks, int anchor, int k, int* out) override;
   int max_drafts() const override { return 7; }
+  size_t state_bytes() const override;
+  void save_state(uint8_t* host) override;
+  void load_state(const uint8_t* host) override;
   size_t vram_bytes() const override { return vram_; }
   std::string describe() const override;
 
@@ -52,6 +55,7 @@ class Mtp : public Drafter {
   HostMapped<float> topv_;
   HostMapped<int> topi_;
   bool pending_first_ = false;  // Rsave_ holds the last prompt cell's residual
+  int pending_c_ = -1;          // its cell index (= the boundary - 1)
   void hc(const HcW& w, int M, float* inj);
   void front(const float* Rin, const int* next_tok, int T, int c0);
   int rest(int row, int c);

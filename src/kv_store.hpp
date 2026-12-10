@@ -77,6 +77,19 @@ class KvStore {
   bool device_gather_ok(int qi) const;
   void gather_single_dev(int qi, const int* sel_dev, int pos, k::AttnRow* row_dev, int* list_dev);
 
+  // ---- Phase 5 prefix bank (synchronise; never on the per-token path)
+  // committed blocks [b0, b0 + n) of layer qi -> units (n x 8 KiB) and indexer block keys (n x 256 B)
+  void export_committed(int qi, int b0, int n, uint8_t* units, uint8_t* bkeys);
+  // the partial block of the committed length (n_commit % 4 tokens): its frontier unit (8 KiB) and raw keys
+  void export_tail(int qi, uint8_t* unit, uint8_t* rawk);
+  // Restore into an EMPTY store (n_total == 0): import_committed places blocks [b0, b0 + n) of layer qi exactly as
+  // commit() would (tier 2, tier 3 when tier 2 is full, recent blocks in tier 1; contiguous: the flat array) and
+  // their block keys into the indexer key array; import_tail writes the partial block and the raw keys of its
+  // tokens into the frontier ring; import_finish(len) sets the committed and total length. Bytes are only copied.
+  void import_committed(int qi, int b0, int n, const uint8_t* units, const uint8_t* bkeys, int len_final);
+  void import_tail(int qi, int len, const uint8_t* unit, const uint8_t* rawk);
+  void import_finish(int len);
+
   // ---- inspection (synchronises)
   void read_committed_unit(int qi, int b, uint8_t* dst);
   void read_frontier_unit(int qi, int b, uint8_t* dst);

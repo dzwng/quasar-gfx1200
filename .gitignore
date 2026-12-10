@@ -8,3 +8,4 @@ kv_cold/
 prefix_bank/
 .claude/settings.local.json
 profiles/
+build_dev/

@@ -19,8 +19,21 @@ class Drafter {
   // a kept rows and, if k > 0, writes k draft tokens for positions p0 + a + 1 .. p0 + a + k to out.
   virtual void step(Engine& e, int p0, int a, const int* toks, int anchor, int k, int* out) = 0;
   virtual int max_drafts() const = 0;
+  // Phase 5 prefix bank: the drafter's own context at a prefill boundary (draft quality only, never output).
+  // prefill_chunk may be called with n_prompt = a checkpoint boundary B <= the real prompt length (the chunk then
+  // ends at B): the drafter's state after it is the state a later run restoring the checkpoint needs.
+  virtual size_t state_bytes() const { return 0; }
+  virtual void save_state(uint8_t* host) { (void)host; }
+  virtual void load_state(const uint8_t* host) { (void)host; }
+  // Phase 5: draft head over the vocabulary rows [0, n) only (0 or >= vocab: full). Drafts only: the verify
+  // decides every token, so output is unchanged; acceptance may change (a target token >= n cannot be drafted).
+  void set_draft_vocab(int n) { dv_ = (n <= 0 || n > kVocab) ? kVocab : n; }
+  int draft_vocab() const { return dv_; }
   virtual size_t vram_bytes() const = 0;
   virtual std::string describe() const = 0;
+
+ protected:
+  int dv_ = kVocab;
 };
 
 // pinned host buffer that kernels can read/write directly (coherent, mapped)

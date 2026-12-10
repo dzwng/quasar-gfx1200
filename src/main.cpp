@@ -3,13 +3,17 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
+#include <map>
+#include <set>
 #include <sstream>
 #include <vector>
 
 #include "dflash2.hpp"
 #include "engine.hpp"
 #include "mtp.hpp"
+#include "prefix_bank.hpp"
 #include "sampler.hpp"
 #include "spec.hpp"
 
@@ -108,9 +112,16 @@ void usage() {
                "  host    : [--host-reserve-mib N (2048)] [--arena-threads N] [--arena-buffered]\n"
                "            [--arena-pageable-layers N] [--arena-verify N]  (byte-compare N records with the checkpoint)\n"
                "  sampling: [--temperature T (0 = greedy)] [--top-k N (20)] [--top-p P (0.95)] [--seed S]\n"
-               "  spec    : [--spec off|dflash2|mtp] [--spec-k N (7)] [--spec-widths 1,2,..] (forced pattern)\n"
+               "  spec    : [--spec off|dflash2|mtp|pld|dflash2+pld|mtp+pld] [--spec-k N (7)] [--spec-widths 1,2,..] (forced pattern)\n"
                "            [--spec-probe N (8)] [--spec-debug-corrupt P] [--spec-debug-seed S]\n"
                "            [--spec-debug-oracle IDS] (stress: forced (M, kept) schedule from the spec-off output) [--mtp-hnorm full|stream]\n"
+               "  vision  : [--mm FILE] (scripts/vision_sidecar.py output: image embeddings + multimodal RoPE positions)\n"
+               "            [--draft-vocab N (100000; 0 = full)] (model drafters: draft head over token ids [0, N) only;\n"
+               "             back to the full head after 4 of the last 64 tokens fall outside) [--draft-vocab-guard N (4)]\n"
+               "            [--pld-nmin N (3)] [--pld-nmax N (5)] [--pld-margin F (0.05)] [--pld-force] (stress: every match drafts)\n"
+               "  bank    : [--prefix-bank DIR] (off by default) [--prefix-bank-cap-gib X (64)] [--prefix-min-tokens N (256)]\n"
+               "            [--prefix-save end|P1,P2,..,end (end)] [--prefix-interval N (0 = off)] [--prefix-readonly]\n"
+               "            [--prefix-save-final] [--prefix-no-verify] [--prefix-disk-reserve-gib X (16)]\n"
                "  transfer: [--host-direct on|off]  (kernels read/write small pinned host buffers directly; off = hipMemcpyAsync)\n"
                "  misc    : [--model DIR] [--ple uring|pread] [--ple-prefetch on|off] [--timing] [--timing-sample N]\n"
                "            [--quiet]\n");
@@ -122,6 +133,8 @@ int main(int argc, char** argv) {
   try {
     EngineConfig cfg;
     int arena_verify = 0;
+    int draft_vocab = 100000;  // Phase 5 default: ids >= 100000 are rare in English prose / code (guarded)
+    std::string mm_path;
     bool profile_save = true;
     const char* envm = std::getenv("MODEL");
     cfg.model_dir = envm ? envm : "/home/zwng/Documents/Models/qwen4-35b-a3b/uncens--dealignai--nvfp4";
@@ -131,6 +144,11 @@ int main(int argc, char** argv) {
     SamplerConfig scfg;
     SpecConfig spc;
     std::string spec_mode = "off";
+    PromptLookup::Params pldp;
+    BankConfig bankc;
+    std::string bank_save = "end";
+    int bank_interval = 0;
+    bool bank_save_final = false;
     bool reserve_set = false, mtp_stream = false;
     for (int i = 1; i < argc; ++i) {
       std::string a = argv[i];
@@ -170,7 +188,9 @@ int main(int argc, char** argv) {
       else if (a == "--seed") scfg.seed = std::stoull(next());
       else if (a == "--spec") {
         spec_mode = next();
-        if (spec_mode != "off" && spec_mode != "dflash2" && spec_mode != "mtp") fail("--spec off|dflash2|mtp");
+        if (spec_mode != "off" && spec_mode != "dflash2" && spec_mode != "mtp" && spec_mode != "pld" &&
+            spec_mode != "dflash2+pld" && spec_mode != "mtp+pld")
+          fail("--spec off|dflash2|mtp|pld|dflash2+pld|mtp+pld");
       } else if (a == "--spec-k") spc.max_k = std::stoi(next());
       else if (a == "--spec-probe") spc.probe_every = std::stoi(next());
       else if (a == "--spec-widths") {
@@ -180,6 +200,22 @@ int main(int argc, char** argv) {
       } else if (a == "--spec-debug-corrupt") spc.corrupt = std::stod(next());
       else if (a == "--spec-debug-oracle") spc.oracle = read_ids(next());
       else if (a == "--spec-debug-seed") spc.debug_seed = std::stoull(next());
+      else if (a == "--draft-vocab") draft_vocab = std::stoi(next());
+      else if (a == "--draft-vocab-guard") spc.vocab_guard = std::stoi(next());
+      else if (a == "--mm") mm_path = next();
+      else if (a == "--pld-nmin") pldp.nmin = std::stoi(next());
+      else if (a == "--pld-nmax") pldp.nmax = std::stoi(next());
+      else if (a == "--pld-margin") pldp.margin = std::stod(next());
+      else if (a == "--pld-force") pldp.force = true;
+      else if (a == "--prefix-bank") bankc.dir = next();
+      else if (a == "--prefix-bank-cap-gib") bankc.cap_gib = std::stod(next());
+      else if (a == "--prefix-min-tokens") bankc.min_tokens = std::stoi(next());
+      else if (a == "--prefix-save") bank_save = next();
+      else if (a == "--prefix-interval") bank_interval = std::stoi(next());
+      else if (a == "--prefix-readonly") bankc.save = false;
+      else if (a == "--prefix-save-final") bank_save_final = true;
+      else if (a == "--prefix-no-verify") bankc.verify = false;
+      else if (a == "--prefix-disk-reserve-gib") bankc.disk_reserve_gib = std::stod(next());
       else if (a == "--mtp-hnorm") {
         const std::string v = next();
         if (v != "full" && v != "stream") fail("--mtp-hnorm full|stream");
@@ -224,18 +260,29 @@ int main(int argc, char** argv) {
     chunk = std::max(1, chunk);
     cfg.max_rows = chunk;
     const bool spec_on = spec_mode != "off";
+    const bool use_pld = spec_mode == "pld" || spec_mode == "dflash2+pld" || spec_mode == "mtp+pld";
+    const std::string model_drafter = spec_mode.rfind("dflash2", 0) == 0 ? "dflash2"
+                                      : spec_mode.rfind("mtp", 0) == 0   ? "mtp"
+                                                                          : "";
     std::unique_ptr<Drafter> drafter;
+    std::unique_ptr<PromptLookup> lookup;
+    if (use_pld) {
+      pldp.kmax = std::min(spc.max_k, 7);
+      lookup = std::make_unique<PromptLookup>(pldp);
+    }
     if (spec_on) {
       if (!dump_path.empty() || repeat) fail("--spec: --dump-layers / --repeat-gen are spec-off tools");
       cfg.spec = true;
-      if (!reserve_set) cfg.vram_reserve_mib = 128.0;  // the drafter is allocated before the slot cache is sized
+      if (!model_drafter.empty() && !reserve_set) cfg.vram_reserve_mib = 128.0;
+      if (model_drafter.empty() && !reserve_set) cfg.vram_reserve_mib = 800.0;  // PLD only: no drafter VRAM
       cfg.before_cache = [&](Engine& e) {
-        if (spec_mode == "dflash2") {
+        if (model_drafter == "dflash2") {
           drafter = std::make_unique<Dflash2>(e);
           e.set_taps(true);
-        } else {
+        } else if (model_drafter == "mtp") {
           drafter = std::make_unique<Mtp>(e, mtp_stream);
         }
+        if (drafter) drafter->set_draft_vocab(draft_vocab);
       };
     }
     Sampler sampler(scfg);
@@ -272,9 +319,10 @@ int main(int argc, char** argv) {
                 cfg.miss_group, s0.vram_used_before_slots_gib, s0.copy_stream_mib, cfg.vram_reserve_mib,
                 cfg.vram_ceiling_mib, cfg.vram_margin_mib, eng.cache().resident_count());
     std::printf("[quasar] KV %s\n", eng.kv().describe().c_str());
-    if (drafter)
-      std::printf("[spec] mode %s: %s; max k %d, widths %s, corrupt %.3f; sampling T=%.3f top-k %d top-p %.3f seed %llu\n",
-                  spec_mode.c_str(), drafter->describe().c_str(), spc.max_k,
+    if (spec_on)
+      std::printf("[spec] mode %s: %s%s; max k %d, widths %s, corrupt %.3f; sampling T=%.3f top-k %d top-p %.3f seed %llu\n",
+                  spec_mode.c_str(), drafter ? drafter->describe().c_str() : "no model drafter",
+                  lookup ? " + prompt lookup (PLD, host only)" : "", spc.max_k,
                   spc.widths.empty() ? "adaptive" : "forced", spc.corrupt, scfg.temperature, scfg.top_k, scfg.top_p,
                   (unsigned long long)scfg.seed);
     std::printf("[quasar] VRAM engine arena %.3f GiB:", gib(eng.arena().total()));
@@ -282,6 +330,28 @@ int main(int argc, char** argv) {
     double vram_peak = vram_used_gib();
     std::printf("\n[quasar] VRAM device used after load %.3f GiB (before start %.3f GiB)\n", vram_peak, vram0);
     if (!dec_path.empty()) eng.record_decisions(true);
+    if (!mm_path.empty()) {  // Phase 5 vision sidecar: "QMM1" n_tok n_rows delta | map[n_tok] | pos3[3 n_tok] | rows
+      if (!model_drafter.empty()) fail("--mm: the model drafters assume text positions; use --spec off or pld");
+      if (!bankc.dir.empty()) fail("--mm: no prefix bank (image placeholders are not content-addressed)");
+      FILE* f = std::fopen(mm_path.c_str(), "rb");
+      if (!f) fail("--mm: cannot open " + mm_path);
+      char mg[4];
+      int32_t hd[3];
+      if (std::fread(mg, 1, 4, f) != 4 || std::memcmp(mg, "QMM1", 4) || std::fread(hd, 4, 3, f) != 3)
+        fail("--mm: bad header");
+      if (hd[0] != int(prompt.size())) fail("--mm: token count differs from --tokens");
+      std::vector<int> map(hd[0]), pos3(size_t(hd[0]) * 3);
+      std::vector<float> rows(size_t(hd[1]) * kHidden);
+      if (std::fread(map.data(), 4, map.size(), f) != map.size() || std::fread(pos3.data(), 4, pos3.size(), f) != pos3.size() ||
+          std::fread(rows.data(), 4, rows.size(), f) != rows.size())
+        fail("--mm: truncated");
+      std::fclose(f);
+      int ninj = 0;
+      for (int r : map) ninj += r >= 0;
+      eng.set_multimodal(map, rows, pos3, hd[2]);
+      std::printf("[mm] %d injected embedding rows (FP32), multimodal RoPE over %d prompt positions, then position "
+                  "+ %d\n", ninj, hd[0], hd[2]);
+    }
 
     std::unique_ptr<DumpWriter> dw;
     if (!dump_path.empty()) dw = std::make_unique<DumpWriter>(dump_path);
@@ -289,10 +359,78 @@ int main(int argc, char** argv) {
     if (!logits_path.empty()) lw = std::make_unique<LogitWriter>(logits_path);
     bool all_finite = true;
 
+    // ---- prefix bank: longest stored prefix -> restore, checkpoints to save during the prefill
+    std::unique_ptr<PrefixBank> bank;
+    uint64_t bank_node = 0;
+    int start = 0;
+    std::map<int, uint64_t> bank_existing;  // position -> node already stored on this prompt's path
+    std::set<int> cps;                      // checkpoint positions to save (prefill chunks end there)
+    double restore_s = 0;
+    if (!bankc.dir.empty()) {
+      if (dw || repeat || !dec_path.empty()) fail("--prefix-bank: not with --dump-layers / --repeat-gen / --record-decisions");
+      bankc.verbose = cfg.verbose;
+      bank = std::make_unique<PrefixBank>(bankc);
+      std::printf("[bank] %s\n", bank->describe().c_str());
+      const double tb = now_s();
+      PrefixBank::Match m = bank->lookup(prompt, int(prompt.size()) - 1);
+      for (uint64_t id : m.on_path) bank_existing[bank->node_pos(id)] = id;
+      if (m.node) {
+        std::string note;
+        if (bank->restore(m.node, prompt, eng, drafter.get(), note)) {
+          start = m.pos;
+          bank_node = m.node;
+        }
+        std::printf("[bank] hit: longest stored prefix %d of %zu prompt tokens (longest common prefix %d): %s\n", m.pos,
+                    prompt.size(), m.lcp, note.c_str());
+      } else {
+        std::printf("[bank] miss: no restorable stored prefix (longest common prefix with a stored path %d)\n", m.lcp);
+      }
+      restore_s = now_s() - tb;
+      if (bankc.save) {
+        std::stringstream ss(bank_save);
+        std::string it;
+        while (std::getline(ss, it, ','))
+          if (!it.empty()) cps.insert(it == "end" ? int(prompt.size()) : std::stoi(it));
+        for (int v = bank_interval; bank_interval > 0 && v <= int(prompt.size()); v += bank_interval) cps.insert(v);
+        if (m.lcp > start && m.lcp < int(prompt.size())) cps.insert(m.lcp);  // the branch point of this prompt
+        for (auto it2 = cps.begin(); it2 != cps.end();)
+          it2 = (*it2 <= start || *it2 > int(prompt.size())) ? cps.erase(it2) : std::next(it2);
+        std::printf("[bank] checkpoints this run:");
+        for (int c : cps) std::printf(" %d%s", c, bank_existing.count(c) ? "(stored)" : "");
+        std::printf("\n");
+      }
+    }
+
     // ---- prompt
     auto t0 = std::chrono::steady_clock::now();
     const float* logits = nullptr;
-    if (dw) {  // positions >= dump_from in chunks of <= 8 with residual capture (bit-identical to any chunking)
+    if (bank) {  // chunked prefill of prompt[start..) with chunks ending at every checkpoint
+      size_t i = size_t(start);
+      while (i < prompt.size()) {
+        auto nb = cps.upper_bound(int(i));
+        const int B = nb == cps.end() ? int(prompt.size()) : *nb;
+        const int n = std::min(chunk, B - int(i));
+        const bool last = i + size_t(n) == prompt.size();
+        logits = eng.forward(prompt.data() + i, n, last ? 1 : 0);
+        eng.commit(eng.n_total());
+        // the drafter treats a checkpoint as the end of the prompt (its context state at B is what a restore needs)
+        if (drafter) drafter->prefill_chunk(eng, prompt.data(), cps.count(B) ? B : int(prompt.size()), int(i), n);
+        i += size_t(n);
+        if (cps.count(int(i))) {
+          HIP_CHECK(hipStreamSynchronize(eng.stream()));
+          if (bank_existing.count(int(i))) {
+            bank_node = bank_existing[int(i)];
+            std::printf("[bank] checkpoint %zu already stored\n", i);
+          } else {
+            std::string note;
+            const uint64_t id = bank->save(eng, drafter.get(), bank_node, prompt, note);
+            if (id) bank_node = id;
+            std::printf("[bank] checkpoint %zu: %s\n", i, note.c_str());
+          }
+        }
+      }
+      HIP_CHECK(hipStreamSynchronize(eng.stream()));
+    } else if (dw) {  // positions >= dump_from in chunks of <= 8 with residual capture (bit-identical to any chunking)
       std::vector<float> resid(size_t(8) * kLayers * kWidth);
       size_t i = 0;
       while (i < prompt.size()) {
@@ -311,13 +449,13 @@ int main(int argc, char** argv) {
         i += n;
         if (dumping && i == prompt.size()) logits = logits + (n - 1) * kVocab;
       }
-    } else if (drafter) {  // chunked prefill; the drafter consumes each chunk (taps / final residuals)
+    } else if (spec_on) {  // chunked prefill; the drafter consumes each chunk (taps / final residuals)
       for (size_t i = 0; i < prompt.size(); i += size_t(chunk)) {
         const int n = int(std::min<size_t>(size_t(chunk), prompt.size() - i));
         const bool last = i + size_t(n) == prompt.size();
         logits = eng.forward(prompt.data() + i, n, last ? 1 : 0);
         eng.commit(eng.n_total());
-        drafter->prefill_chunk(eng, prompt.data(), int(prompt.size()), int(i), n);
+        if (drafter) drafter->prefill_chunk(eng, prompt.data(), int(prompt.size()), int(i), n);
       }
       HIP_CHECK(hipStreamSynchronize(eng.stream()));
     } else {
@@ -375,9 +513,10 @@ int main(int argc, char** argv) {
       sB = eng.stats();
       tA = std::chrono::duration<double>(a1 - a0).count();
       tB = std::chrono::duration<double>(a2 - a1).count();
-    } else if (drafter) {
-      spec_generate(eng, *drafter, sampler, spc, first_logits.data(), int(prompt.size()), gen, stop, generated, margins,
-                    sstats);
+    } else if (spec_on) {
+      if (lookup) lookup->reset(prompt.data(), int(prompt.size()));
+      spec_generate(eng, drafter.get(), lookup.get(), sampler, spc, first_logits.data(), int(prompt.size()), gen, stop,
+                    generated, margins, sstats);
     } else {
       gen_loop(true, generated, margins, hashA, lw.get(), dw.get());
     }
@@ -403,16 +542,35 @@ int main(int argc, char** argv) {
       std::ofstream o(out_tokens);
       for (size_t i = 0; i < seq.size(); ++i) o << seq[i] << (i + 1 < seq.size() ? " " : "\n");
     }
+    if (bank && bankc.save && bank_save_final && !generated.empty()) {
+      // state after the generation: prompt + generated[:-1] (the last emitted token is never forwarded); no drafter
+      // state (the drafter has not absorbed the last verify)
+      std::vector<int> path(seq.begin(), seq.end() - 1);
+      if (int(path.size()) == eng.n_total()) {
+        std::string note;
+        const uint64_t id = bank->save(eng, nullptr, bank_node, path, note);
+        if (id) bank_node = id;
+        std::printf("[bank] final checkpoint %d: %s\n", eng.n_total(), note.c_str());
+      }
+    }
+    if (bank)
+      std::printf("[bank] restore %.2f s (%.2f GiB), saved %d node(s) %.2f GiB in %.2f s, skipped %d, evicted %d; %s\n",
+                  bank->stats().restore_s, gib(bank->stats().restore_bytes), bank->stats().saved,
+                  gib(bank->stats().save_bytes), bank->stats().save_s, bank->stats().skipped, bank->stats().evicted,
+                  bank->describe().c_str());
     if (!state_path.empty()) eng.dump_state(state_path);
-    if (drafter) std::printf("%s", spec_report(sstats).c_str());
+    if (spec_on) std::printf("%s", spec_report(sstats, lookup.get()).c_str());
     if (!sampler.greedy()) std::printf("[quasar] sampler draws %llu\n", (unsigned long long)sampler.draws());
     if (!dec_path.empty()) {
       eng.write_decisions(dec_path);
       std::printf("[quasar] decisions: %zu positions -> %s\n", eng.decisions().size(), dec_path.c_str());
     }
     const EngineStats& s = eng.stats();
+    if (bank)
+      std::printf("[quasar] prefix bank: %d prompt tokens restored (%.3f s), %zu prefilled\n", start, restore_s,
+                  prompt.size() - size_t(start));
     std::printf("[quasar] prompt %zu tok in %.3f s (%.2f tok/s), gen %zu tok in %.3f s (%.2f tok/s)\n", prompt.size(),
-                tp, prompt.size() / std::max(tp, 1e-9), generated.size(), tg,
+                tp, (prompt.size() - size_t(start)) / std::max(tp, 1e-9), generated.size(), tg,
                 generated.size() > 1 ? (generated.size() - 1) / std::max(tg, 1e-9) : 0.0);
     std::printf("[quasar] prefill: expert misses %llu (host upload %.3f s), moe wait %.3f s, qsa wait %.3f s\n",
                 (unsigned long long)sp.expert_misses, sp.expert_upload_s, sp.moe_wait_s, sp.qsa_wait_s);
@@ -497,7 +655,7 @@ int main(int argc, char** argv) {
                   "rss_anon_gib=%.2f memavail_start_gib=%.2f memavail_end_gib=%.2f warm_alloc_blocks=%lld "
                   "warm_cap_blocks=%lld cold_writes=%llu cold_reads=%llu load_s=%.2f arena_fill_s=%.2f "
                   "ple_wait_ms_per_fwd=%.4f ple_wait_dec_ms=%.4f ple_wait_pre_ms=%.3f\n",
-                  prompt.size(), tp, prompt.size() / std::max(tp, 1e-9), generated.size(), tg,
+                  prompt.size(), tp, (prompt.size() - size_t(start)) / std::max(tp, 1e-9), generated.size(), tg,
                   generated.size() > 1 ? (generated.size() - 1) / std::max(tg, 1e-9) : 0.0, s.slots,
                   cfg.cache_policy == CachePolicy::LRU ? "lru" : "lfu", cfg.prefetch,
                   dec_hits / std::max<double>(1, dec_hits + dec_miss), dec_miss / std::max<double>(1, double(s.rows_phase[0])),

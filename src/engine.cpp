@@ -124,6 +124,8 @@ void Engine::save_profile() const {
 Engine::~Engine() {
   if (s_) (void)hipStreamSynchronize(s_);
   if (cp_) (void)hipStreamSynchronize(cp_);
+  for (void* p : {(void*)mm_map_, (void*)mm_pos_, (void*)mm_rows_})
+    if (p) (void)hipFree(p);
   cache_.reset();
   for (void* p : {(void*)logits_host_, (void*)resid_host_, (void*)sid_host_, (void*)ids_host_, (void*)sel_host_,
                   (void*)dec_sel_host_, (void*)ple_raw_host_, (void*)embed_rows_host_, (void*)psid_host_,
@@ -453,10 +455,32 @@ void Engine::qsa_attend_host(int qi, int p0, int r0, int rn, bool need_sel) {
   }
 }
 
+void Engine::set_multimodal(const std::vector<int>& map, const std::vector<float>& rows, const std::vector<int>& pos3,
+                            int delta) {
+  if (kv_->n_total() != 0) fail("set_multimodal: before the prompt only");
+  if (rows.size() % kHidden || map.empty() || pos3.size() % 3) fail("set_multimodal: bad shapes");
+  for (int r : map)
+    if (r >= int(rows.size() / kHidden)) fail("set_multimodal: map row out of range");
+  HIP_CHECK(hipMalloc(&mm_map_, map.size() * 4));
+  HIP_CHECK(hipMalloc(&mm_rows_, std::max<size_t>(rows.size(), 1) * 4));
+  HIP_CHECK(hipMalloc(&mm_pos_, std::max<size_t>(pos3.size(), 3) * 4));
+  HIP_CHECK(hipMemcpy(mm_map_, map.data(), map.size() * 4, hipMemcpyHostToDevice));
+  if (!rows.empty()) HIP_CHECK(hipMemcpy(mm_rows_, rows.data(), rows.size() * 4, hipMemcpyHostToDevice));
+  if (!pos3.empty()) HIP_CHECK(hipMemcpy(mm_pos_, pos3.data(), pos3.size() * 4, hipMemcpyHostToDevice));
+  mm_map_n_ = int(map.size());
+  mm_pos_n_ = int(pos3.size() / 3);
+  mm_delta_ = delta;
+}
+
 void Engine::qsa(int L, int p0, int M) {
   const LayerW& w = L_[L];
   const int qi = qsa_index(L);
-  const k::QsaFrontier fr = kv_->frontier(qi);
+  k::QsaFrontier fr = kv_->frontier(qi);
+  if (mm_pos_) {
+    fr.rpos = mm_pos_;
+    fr.rpos_n = mm_pos_n_;
+    fr.rpos_delta = mm_delta_;
+  }
   k::Gemv g;
   g.K = kHidden;
   g.X = mixed_;
@@ -739,6 +763,7 @@ const float* Engine::forward(const int* toks, int M, int nlogits, float* resid) 
     HIP_CHECK(hipMemcpyAsync(embed_rows_dev_, embed_rows_host_, size_t(M) * kHidden * 2, hipMemcpyHostToDevice, s_));
     k::embed_rows(embed_rows_dev_, x_, M, s_);
   }
+  if (mm_map_) k::inject_rows(mm_map_, mm_map_n_, mm_rows_, p0, x_, M, s_);
   mark(T_EMBED);
   // pending residual update: x += out * inj (fused into the next grouped norm)
   const float* pend_inj = nullptr;
@@ -903,6 +928,39 @@ void Engine::restore(const Snapshot& s) {
   HIP_CHECK(hipMemcpyAsync(conv_, s.conv, size_t(kNumGdn) * kGdnQkv * 3 * 4, hipMemcpyDeviceToDevice, s_));
   HIP_CHECK(hipMemcpyAsync(ple_state_, s.ple, size_t(kPleState) * kWidth * 4, hipMemcpyDeviceToDevice, s_));
   HIP_CHECK(hipStreamSynchronize(s_));
+}
+
+// ============================================================ Phase 5: prefix bank
+size_t Engine::state_bytes() {
+  return (size_t(kNumGdn) * kGdnVH * kGdnDK * kGdnDV + size_t(kNumGdn) * kGdnQkv * 3 + size_t(kPleState) * kWidth) * 4;
+}
+
+void Engine::export_states(uint8_t* host) {
+  if (vlast_) fail("export_states: a verify forward is pending");
+  HIP_CHECK(hipStreamSynchronize(s_));
+  const size_t bs = size_t(kNumGdn) * kGdnVH * kGdnDK * kGdnDV * 4, bc = size_t(kNumGdn) * kGdnQkv * 3 * 4,
+               bp = size_t(kPleState) * kWidth * 4;
+  HIP_CHECK(hipMemcpy(host, S_, bs, hipMemcpyDeviceToHost));
+  HIP_CHECK(hipMemcpy(host + bs, conv_, bc, hipMemcpyDeviceToHost));
+  HIP_CHECK(hipMemcpy(host + bs + bc, ple_state_, bp, hipMemcpyDeviceToHost));
+}
+
+void Engine::import_states(const uint8_t* host) {
+  if (n_total() != 0 || st_.forwards != 0) fail("import_states: the engine is not fresh");
+  HIP_CHECK(hipStreamSynchronize(s_));
+  const size_t bs = size_t(kNumGdn) * kGdnVH * kGdnDK * kGdnDV * 4, bc = size_t(kNumGdn) * kGdnQkv * 3 * 4,
+               bp = size_t(kPleState) * kWidth * 4;
+  HIP_CHECK(hipMemcpy(S_, host, bs, hipMemcpyHostToDevice));
+  HIP_CHECK(hipMemcpy(conv_, host + bs, bc, hipMemcpyHostToDevice));
+  HIP_CHECK(hipMemcpy(ple_state_, host + bs + bc, bp, hipMemcpyHostToDevice));
+}
+
+void Engine::import_finish(const int* toks, int n) {
+  if (n_total() != 0 || st_.forwards != 0) fail("import_finish: the engine is not fresh");
+  for (int i = 0; i < n; ++i)
+    if (toks[i] < 0 || toks[i] >= kVocab) fail("import_finish: token id out of range");
+  kv_->import_finish(n);
+  hist_.assign(toks, toks + n);
 }
 
 // ============================================================ dumps

@@ -184,10 +184,10 @@ void Dflash2::block(int anchor, int s, int k, int* out) {
   {
     k::Gemv g;
     g.K = kHidden; g.X = fn_ + kHidden; g.ldx = kHidden;
-    g.add(lm_head_, logits_, kVocab, kVocab);
+    g.add(lm_head_, logits_, dv_, kVocab);
     k::gemv(g, k, s_);
   }
-  k::topk_rows(logits_, kVocab, kVocab, k, k::kTopKMax, topk_scr_, topv_, topi_, s_);
+  k::topk_rows(logits_, kVocab, dv_, k, k::kTopKMax, topk_scr_, topv_, topi_, s_);
   {
     k::Gemv g;
     g.K = kHidden; g.X = fn_ + kHidden; g.ldx = kHidden;
@@ -197,6 +197,24 @@ void Dflash2::block(int anchor, int s, int k, int* out) {
   k::df2_select(hp_, topv_, topi_, cbA_, cbB_, anchor, k, out_.dev, s_);
   HIP_CHECK(hipStreamSynchronize(s_));
   for (int i = 0; i < k; ++i) out[i] = out_.host[i];
+}
+
+void Dflash2::save_state(uint8_t* host) {
+  HIP_CHECK(hipStreamSynchronize(s_));
+  const size_t b = size_t(kRing) * 256 * 2;
+  for (int l = 0; l < kLayers; ++l) {
+    HIP_CHECK(hipMemcpy(host + size_t(2 * l) * b, ring_k_[l], b, hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(host + size_t(2 * l + 1) * b, ring_v_[l], b, hipMemcpyDeviceToHost));
+  }
+}
+
+void Dflash2::load_state(const uint8_t* host) {
+  HIP_CHECK(hipStreamSynchronize(s_));
+  const size_t b = size_t(kRing) * 256 * 2;
+  for (int l = 0; l < kLayers; ++l) {
+    HIP_CHECK(hipMemcpy(ring_k_[l], host + size_t(2 * l) * b, b, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(ring_v_[l], host + size_t(2 * l + 1) * b, b, hipMemcpyHostToDevice));
+  }
 }
 
 void Dflash2::prefill_chunk(Engine& e, const int* prompt, int n_prompt, int p0, int M) {

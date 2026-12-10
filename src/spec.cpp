@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <random>
 
 #include "arena.hpp"
@@ -72,6 +73,22 @@ struct Adaptive {
   int probe_k = 0;
   uint64_t interval = 0, next_probe = 0;
   static void ema(double& x, double v, double a) { x = x < 0 ? v : x + a * (v - x); }
+  // Phase 5 (width stability): one stalled forward (a page fault, a burst of expert misses, a thermal pause) used to
+  // set a width's cost for many steps -- a 370 ms verify at M = 3 kept the MTP width off k = 2 for a whole run
+  // (logs/p5/dvocab_100000/mtp_code.log). A sample now counts at most 2x the current estimate, and a first sample at
+  // most 3x the cheapest measured verify. Policy only: the widths never change the output.
+  void note_verify(int M, double ms) {
+    double lo = -1;
+    for (double c : vcost)
+      if (c >= 0) lo = lo < 0 ? c : std::min(lo, c);
+    if (vcost[M] >= 0) ms = std::min(ms, 2.0 * vcost[M]);
+    else if (lo >= 0) ms = std::min(ms, 3.0 * lo);
+    ema(vcost[M], ms, 0.2);
+  }
+  void note_draft(int k, double ms) {
+    if (dcost[k] >= 0) ms = std::min(ms, 2.0 * dcost[k]);
+    ema(dcost[k], ms, 0.2);
+  }
 };
 
 }  // namespace
@@ -84,13 +101,16 @@ int SpecStats::covered() const {
   return c;
 }
 
-void spec_generate(Engine& e, Drafter& d, Sampler& smp, const SpecConfig& sc, const float* first_logits,
-                   int n_prompt, int gen, bool stop, std::vector<int>& out, std::vector<float>& margins,
-                   SpecStats& st) {
+void spec_generate(Engine& e, Drafter* d, PromptLookup* pl, Sampler& smp, const SpecConfig& sc,
+                   const float* first_logits, int n_prompt, int gen, bool stop, std::vector<int>& out,
+                   std::vector<float>& margins, SpecStats& st) {
   if (gen <= 0) return;
   std::mt19937_64 drng(sc.debug_seed);
-  const int kcap = std::min({sc.max_k, d.max_drafts(), kMaxVerify - 1});
+  const int kcap = std::min({sc.max_k, d ? d->max_drafts() : kMaxVerify - 1, kMaxVerify - 1});
+  const int pcap = std::min(sc.max_k, kMaxVerify - 1);  // PLD widths (no drafter limit)
   auto done = [&](int t) { return (stop && (t == 248046 || t == kEos)) || int(out.size()) >= gen; };
+  std::deque<int> oov_win;
+  int oov_n = 0;
   auto emit = [&](const float* lg) {
     const double t0 = now_s();
     float mg = 0.f;
@@ -98,12 +118,27 @@ void spec_generate(Engine& e, Drafter& d, Sampler& smp, const SpecConfig& sc, co
     const int t = smp.greedy() ? am : smp.sample(lg, kVocab);
     margins.push_back(mg);
     out.push_back(t);
+    if (pl) pl->append(&t, 1);
+    if (d && d->draft_vocab() < kVocab && sc.vocab_guard > 0) {
+      oov_win.push_back(t >= d->draft_vocab());
+      oov_n += oov_win.back();
+      if (oov_win.size() > 64) {
+        oov_n -= oov_win.front();
+        oov_win.pop_front();
+      }
+      if (oov_n >= sc.vocab_guard) d->set_draft_vocab(kVocab);
+    }
+    if (d) st.draft_vocab_end = d->draft_vocab();
     st.sample_ms += 1e3 * (now_s() - t0);
     ++st.emitted;
     return t;
   };
   Adaptive ad;
   size_t wi = 0;
+  if (pl) {  // prior of the alternative's rate: the model drafter (Phase-4 averages) or a plain decode step
+    if (d) pl->set_alt_prior(2.2, 40.0);
+    else pl->set_alt_prior(1.0, 25.0);
+  }
   // oracle schedule (stress gate): cycle over (M, kept) for M = 1..8, kept = 1..M, then one (1, 1) step
   std::vector<std::pair<int, int>> sched;
   for (int m = 1; m <= kMaxVerify; ++m)
@@ -111,50 +146,80 @@ void spec_generate(Engine& e, Drafter& d, Sampler& smp, const SpecConfig& sc, co
   sched.push_back({1, 1});
   size_t si = 0;
   int want_keep = 0;
-  if (!sc.oracle.empty() && kcap < kMaxVerify - 1) fail("--spec-debug-oracle needs max k 7");
-  auto choose = [&]() {
-    const int remaining = gen - int(out.size());
-    int k;
-    if (!sc.oracle.empty()) {
-      const auto [m, a] = sched[si++ % sched.size()];
-      want_keep = a;
-      k = m - 1;
-    } else {
-      k = sc.widths.empty() ? ad.choose(kcap, sc.probe_every) : sc.widths[wi++ % sc.widths.size()];
-    }
-    k = std::max(0, std::min({k, kcap, remaining - 1}));
-    return k;
-  };
-  std::vector<int> drafts(kMaxVerify, 0), rows(kMaxVerify, 0);
+  if (!sc.oracle.empty() && (d ? kcap : pcap) < kMaxVerify - 1) fail("--spec-debug-oracle needs max k 7");
+  std::vector<int> drafts(kMaxVerify, 0), rows(kMaxVerify, 0), pdr(kMaxVerify, 0);
   auto corrupt = [&](int k) {
     if (sc.corrupt <= 0) return;
     std::uniform_real_distribution<double> u(0.0, 1.0);
     for (int i = 0; i < k; ++i)
       if (u(drng) < sc.corrupt) drafts[i] = int((uint64_t(drafts[i]) + 1 + drng() % uint64_t(kVocab - 1)) % kVocab);
   };
-  auto draft = [&](int p0, int a, const int* toks, int anchor, int k) {
+  enum Kind { MODEL, PLD, PLAIN };
+  Kind kind = PLAIN;
+  int kmodel = 0;        // drafts of the model drafter in a model cycle (before a PLD extension)
+  double cycle_pre = 0;  // ms spent before the verify of the current cycle (draft / context absorb)
+  // Decide the next cycle after the verify that started at p0 kept a rows (a = 0: after the prompt), the last
+  // emitted token `anchor` not yet in the target. Sets kind, k and drafts; feeds the model drafter its context.
+  auto plan = [&](int p0, int a, const int* toks, int anchor) -> int {
+    const int remaining = gen - int(out.size());
     const double t0 = now_s();
-    d.step(e, p0, a, toks, anchor, k, drafts.data());
-    const double ms = 1e3 * (now_s() - t0);
-    st.draft_ms += ms;
-    st.dms_by_k[k] += ms;
-    st.dn_by_k[k]++;
-    Adaptive::ema(ad.dcost[k], ms, 0.2);
-    if (!sc.oracle.empty()) {  // the anchor is at position s = p0 + a; draft i is position s + 1 + i
-      const int s = p0 + a;
+    if (!sc.oracle.empty()) {
+      const auto [m, keep] = sched[si++ % sched.size()];
+      want_keep = keep;
+      int k = std::max(0, std::min({m - 1, d ? kcap : pcap, remaining - 1}));
+      if (d) d->step(e, p0, a, toks, anchor, k, drafts.data());
+      const int s = p0 + a;  // the anchor's position; draft i is position s + 1 + i
       for (int i = 0; i < k; ++i) {
         const size_t q = size_t(s) + 1 + size_t(i);
         drafts[i] = q < sc.oracle.size() ? sc.oracle[q] : 0;
       }
       if (want_keep >= 1 && want_keep <= k) drafts[want_keep - 1] = (drafts[want_keep - 1] + 1) % kVocab;
+      corrupt(k);
+      kind = d ? MODEL : PLD;
+      kmodel = d ? k : 0;
+      cycle_pre = 1e3 * (now_s() - t0);
+      return k;
     }
+    if (pl) {
+      const int room = std::max(0, std::min(pcap, remaining - 1));
+      const int np = room > 0 ? pl->propose(room, pdr.data()) : 0;
+      if (np > 0) {
+        if (d) d->step(e, p0, a, toks, anchor, 0, nullptr);  // the model drafter absorbs the kept rows only
+        const double ms = 1e3 * (now_s() - t0);
+        pl->note_pld_overhead(ms);
+        for (int i = 0; i < np; ++i) drafts[i] = pdr[i];
+        corrupt(np);
+        kind = PLD;
+        kmodel = 0;
+        cycle_pre = ms;
+        return np;
+      }
+    }
+    if (!d) {
+      kind = PLAIN;
+      kmodel = 0;
+      cycle_pre = 1e3 * (now_s() - t0);
+      return 0;
+    }
+    int k = sc.widths.empty() ? ad.choose(kcap, sc.probe_every) : sc.widths[wi++ % sc.widths.size()];
+    k = std::max(0, std::min({k, kcap, remaining - 1}));
+    d->step(e, p0, a, toks, anchor, k, drafts.data());
+    const double ms = 1e3 * (now_s() - t0);
+    st.dms_by_k[k] += ms;
+    st.dn_by_k[k]++;
+    ad.note_draft(k, ms);
+    kmodel = k;
+    if (pl && k > 0) k = pl->extend(drafts.data(), k, std::max(0, std::min(pcap, remaining - 1)), drafts.data());
     corrupt(k);
+    kind = MODEL;
+    cycle_pre = 1e3 * (now_s() - t0);
+    return k;
   };
 
   int t = emit(first_logits);
   if (done(t)) return;
-  int k = choose();
-  draft(n_prompt, 0, nullptr, t, k);
+  int k = plan(n_prompt, 0, nullptr, t);
+  st.draft_ms += cycle_pre;
   int anchor = t;
   for (;;) {
     const int p0 = e.n_total();
@@ -169,7 +234,7 @@ void spec_generate(Engine& e, Drafter& d, Sampler& smp, const SpecConfig& sc, co
     st.verify_ms += vms;
     st.vms_by_m[M] += vms;
     st.vn_by_m[M]++;
-    Adaptive::ema(ad.vcost[M], vms, 0.2);
+    ad.note_verify(M, vms);
     int a = 0, tested = 0, nacc = 0;
     bool fin = false;
     for (int i = 0; i < M; ++i) {
@@ -185,23 +250,48 @@ void spec_generate(Engine& e, Drafter& d, Sampler& smp, const SpecConfig& sc, co
     t0 = now_s();
     e.accept(a);
     HIP_CHECK(hipStreamSynchronize(e.stream()));
-    st.accept_ms += 1e3 * (now_s() - t0);
+    const double ams = 1e3 * (now_s() - t0);
+    st.accept_ms += ams;
     ++st.steps;
     st.drafted += uint64_t(k);
     st.accepted += uint64_t(nacc);
     st.hist[nacc]++;
     st.width_hist[k]++;
     st.coverage[a][M][p0 & 3]++;
-    for (int j = 1; j <= tested; ++j) Adaptive::ema(ad.p[j], j <= nacc ? 1.0 : 0.0, 0.1);
-    if (sc.widths.empty()) ad.probe_result(nacc, sc.probe_every);
+    const double cyc = cycle_pre + vms + ams;
+    if (kind == MODEL) {
+      ++st.model_steps;
+      st.model_emitted += uint64_t(a);
+      st.model_ms += cyc;
+      // the adaptive width only learns from the model drafter's own drafts
+      const int mt = std::min(tested, kmodel), mn = std::min(nacc, kmodel);
+      for (int j = 1; j <= mt; ++j) Adaptive::ema(ad.p[j], j <= mn ? 1.0 : 0.0, 0.1);
+      if (sc.widths.empty()) ad.probe_result(mn, sc.probe_every);
+      if (pl) {
+        pl->observe_extension(kmodel, nacc);
+        pl->note_alt(a, cyc);
+      }
+    } else if (kind == PLD) {
+      ++st.pld_steps;
+      st.pld_drafted += uint64_t(k);
+      st.pld_accepted += uint64_t(nacc);
+      st.pld_emitted += uint64_t(a);
+      st.pld_hist[nacc]++;
+      st.pld_ms += cyc;
+      if (pl) pl->observe(k, nacc);
+    } else {
+      ++st.plain_steps;
+      if (pl) pl->note_alt(a, cyc);
+    }
+    if (pl) pl->note_verify(M, vms + ams);
     if (fin) break;
     anchor = t;
-    k = choose();
-    draft(p0, a, out.data() + (out.size() - size_t(a)), anchor, k);
+    k = plan(p0, a, out.data() + (out.size() - size_t(a)), anchor);
+    st.draft_ms += cycle_pre;
   }
 }
 
-std::string spec_report(const SpecStats& st) {
+std::string spec_report(const SpecStats& st, const PromptLookup* pl) {
   char b[1024];
   std::string s;
   const double steps = double(std::max<uint64_t>(1, st.steps));
@@ -214,6 +304,11 @@ std::string spec_report(const SpecStats& st) {
                 double(st.emitted - 1) / steps, st.accepted / steps, st.draft_ms / steps, st.verify_ms / steps,
                 st.accept_ms / steps, st.sample_ms / steps, st.covered());
   s += b;
+  if (st.draft_vocab_end) {
+    std::snprintf(b, sizeof(b), "[spec] model drafter head vocabulary at the end: %d of %d ids%s\n", st.draft_vocab_end,
+                  kVocab, st.draft_vocab_end == kVocab ? "" : " (--draft-vocab)");
+    s += b;
+  }
   s += "[spec] accepted-drafts histogram:";
   for (int i = 0; i <= kMaxVerify - 1; ++i) {
     std::snprintf(b, sizeof(b), " %d:%llu", i, (unsigned long long)st.hist[i]);
@@ -234,6 +329,30 @@ std::string spec_report(const SpecStats& st) {
   for (int k = 0; k < kMaxVerify; ++k) {
     std::snprintf(b, sizeof(b), " %d:%.2f(%llu)", k, st.dn_by_k[k] ? st.dms_by_k[k] / st.dn_by_k[k] : 0.0,
                   (unsigned long long)st.dn_by_k[k]);
+    s += b;
+  }
+  std::snprintf(b, sizeof(b),
+                "\n[spec] cycles: model %llu (%.3f emitted/cycle, %.2f ms/cycle) | pld %llu (drafted %llu accepted %llu, "
+                "%.3f emitted/cycle, %.2f ms/cycle) | plain %llu",
+                (unsigned long long)st.model_steps, st.model_steps ? double(st.model_emitted) / st.model_steps : 0.0,
+                st.model_steps ? st.model_ms / st.model_steps : 0.0, (unsigned long long)st.pld_steps,
+                (unsigned long long)st.pld_drafted, (unsigned long long)st.pld_accepted,
+                st.pld_steps ? double(st.pld_emitted) / st.pld_steps : 0.0, st.pld_steps ? st.pld_ms / st.pld_steps : 0.0,
+                (unsigned long long)st.plain_steps);
+  s += b;
+  s += " | pld accepted histogram:";
+  for (int i = 0; i <= kMaxVerify - 1; ++i) {
+    std::snprintf(b, sizeof(b), " %d:%llu", i, (unsigned long long)st.pld_hist[i]);
+    s += b;
+  }
+  if (pl) {
+    const PromptLookup::Stats& p = pl->stats();
+    std::snprintf(b, sizeof(b),
+                  "\n[pld] lookups %ld matches %ld proposals %ld declined %ld | drafted %ld accepted %ld full %ld zero %ld | "
+                  "extensions %ld (drafted %ld accepted %ld) | class acceptance %.2f %.2f %.2f %.2f %.2f | alt rate %.4f tok/ms",
+                  p.lookups, p.matches, p.proposals, p.declined, p.drafted, p.accepted, p.full, p.zero, p.ext_cycles,
+                  p.ext_drafted, p.ext_accepted, pl->class_accept(0), pl->class_accept(1), pl->class_accept(2),
+                  pl->class_accept(3), pl->class_accept(4), pl->alt_rate());
     s += b;
   }
   s += "\n[spec] coverage triples (kept/M/p0mod4):";

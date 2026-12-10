@@ -43,6 +43,10 @@ void gemv(const Gemv& g, int M, hipStream_t s);
 // M > 8 uses an LDS-staged 8-row x 32-output tile with the identical per-(row, output) arithmetic. Test/bench
 // switch: set_gemm_tile(false) routes M > 8 through the Phase-2 8-row GEMV tiles instead.
 void set_gemm_tile(bool on);
+// Phase 5 verify-row kernels (bit-identical to the Phase-4 ones; switches for tests / benchmarks only)
+void set_hc_verify(bool on);        // hc_up_mix_v_k for 2 <= M <= 8
+void set_gdn_verify(bool on);       // gdn_rec_v_k for M >= min (Phase-4 gdn_rec_k otherwise)
+void set_gdn_verify_min(int m);     // default 1
 
 // ------------------------------------------------------------------ hyper-connections
 // x[m][8192] (optionally) += out[m][i] * inj[m][s] (stream s = i / 2048), written back to x;
@@ -59,6 +63,9 @@ void add_norm(float* x, int ldx, const float* out, int ldo, const float* inj, in
 void hc_up_mix(const float* dd, int lddd, const bf16* up, const float* n, int ldn, float* mixed, int ldmix,
                float* inj_out, int M, hipStream_t s, float* act = nullptr);
 void embed_rows(const bf16* rows /*[M][2048]*/, float* x /*[M][8192]*/, int M, hipStream_t s);
+// Phase 5 embedding injection (vision sidecar): rows m whose position p0 + m < map_n has map[p0 + m] = r >= 0 get
+// x[m][s][i] = rows[r][i] (FP32) in all 4 streams, replacing the token embedding (the reference's masked_scatter).
+void inject_rows(const int* map, int map_n, const float* rows /*[n][2048]*/, int p0, float* x, int M, hipStream_t s);
 
 // ------------------------------------------------------------------ Gated DeltaNet
 // P[m] = [qkv 8192 | z 4096 | b 32 | a 32] (ld = ldp). Conv over the M tokens in order (state[8192][3]).
@@ -79,6 +86,13 @@ struct QsaFrontier {  // one QSA layer's frontier ring (VRAM)
   bf16* rawk;      // [fcap_units * 4][128] raw indexer keys (BF16)
   bf16* bk;        // [fcap_units][128] block keys of blocks completed inside the frontier
   int fcap_units;  // power of two
+  // Phase 5 multimodal RoPE (vision prompts only; nullptr = text positions, the Phase-4 path): rotary position of
+  // token pos is (t, h, w) = rpos[3 pos ..] for pos < rpos_n, else pos + rpos_delta on all three axes. The 32
+  // rotary frequencies are interleaved T/H/W as the reference (mrope_section [11, 11, 10]: f % 3 == 1 -> H,
+  // f % 3 == 2 && f < 30 -> W, else T). For text tokens t = h = w, so the rotation equals the 1-D one.
+  const int* rpos = nullptr;
+  int rpos_n = 0;
+  int rpos_delta = 0;
 };
 // P[m] = [q+gate 8192 | k 512 | v 512 | idx_qk 640] (ld = ldp); row m is at position pos0 + m.
 // q[m][16][256] (q_norm + RoPE), gate[m][4096], iq[m][4][128] (q_layernorm + RoPE), and K/V/raw key of the

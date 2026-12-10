@@ -196,15 +196,56 @@ int Mtp::rest(int row, int c) {
   {
     k::Gemv g;
     g.K = kHidden; g.X = mixed_; g.ldx = kHidden;
-    g.add(lm_head_, logits_, kVocab, kVocab);
+    g.add(lm_head_, logits_, dv_, kVocab);
     k::gemv(g, 1, s_);
   }
-  k::topk_rows(logits_, kVocab, kVocab, 1, 1, topk_scr_, topv_.dev, topi_.dev, s_);
+  k::topk_rows(logits_, kVocab, dv_, 1, 1, topk_scr_, topv_.dev, topi_.dev, s_);
   HIP_CHECK(hipStreamSynchronize(s_));
   return topi_.host[0];
 }
 
+size_t Mtp::state_bytes() const {
+  return size_t(kFcap) * k::kUnitBytes + size_t(kFcap) * 4 * kIdxD * 2 + size_t(kFcap) * kIdxD * 2 + size_t(kWidth) * 4 + 8;
+}
+
+void Mtp::save_state(uint8_t* host) {
+  HIP_CHECK(hipStreamSynchronize(s_));
+  size_t o = 0;
+  auto d2h = [&](const void* p, size_t b) {
+    HIP_CHECK(hipMemcpy(host + o, p, b, hipMemcpyDeviceToHost));
+    o += b;
+  };
+  d2h(fr_.units, size_t(kFcap) * k::kUnitBytes);
+  d2h(fr_.rawk, size_t(kFcap) * 4 * kIdxD * 2);
+  d2h(fr_.bk, size_t(kFcap) * kIdxD * 2);
+  d2h(Rsave_, size_t(kWidth) * 4);
+  const int32_t pend[2] = {pending_first_ ? 1 : 0, pending_c_};
+  std::memcpy(host + o, pend, 8);
+}
+
+void Mtp::load_state(const uint8_t* host) {
+  HIP_CHECK(hipStreamSynchronize(s_));
+  size_t o = 0;
+  auto h2d = [&](void* p, size_t b) {
+    HIP_CHECK(hipMemcpy(p, host + o, b, hipMemcpyHostToDevice));
+    o += b;
+  };
+  h2d(fr_.units, size_t(kFcap) * k::kUnitBytes);
+  h2d(fr_.rawk, size_t(kFcap) * 4 * kIdxD * 2);
+  h2d(fr_.bk, size_t(kFcap) * kIdxD * 2);
+  h2d(Rsave_, size_t(kWidth) * 4);
+  int32_t pend[2];
+  std::memcpy(pend, host + o, 8);
+  pending_first_ = pend[0] != 0;
+  pending_c_ = pend[1];
+}
+
 void Mtp::prefill_chunk(Engine& e, const int* prompt, int n_prompt, int p0, int M) {
+  // a checkpoint boundary (or a restored prefix) ended at p0: its last cell pairs R_{p0-1} with the token at p0
+  if (pending_first_ && pending_c_ == p0 - 1 && p0 >= 1) {
+    front(Rsave_, prompt + p0, 1, p0 - 1);
+    pending_first_ = false;
+  }
   // cells whose next token is in the prompt, within reach of the first draft's window; the last prompt cell
   // waits (Rsave_) for the first emitted token
   const int lo = std::max(p0, n_prompt - 1 - (kWinBlocks + 2) * kIdxBlk);
@@ -217,6 +258,7 @@ void Mtp::prefill_chunk(Engine& e, const int* prompt, int n_prompt, int p0, int 
   if (n_prompt - 1 >= p0 && n_prompt - 1 < p0 + M) {
     k::copy_bytes(Rsave_, X + size_t(n_prompt - 1 - p0) * kWidth, size_t(kWidth) * 4, s_);
     pending_first_ = true;
+    pending_c_ = n_prompt - 1;
   }
 }
 

@@ -50,3 +50,25 @@
   - a worst-case drafter costs 4 %
 - The ~120 per-token `hipMemcpyAsync` calls were replaced by kernel access to fine-grained pinned memory (`--host-direct`, bit-identical, +1 %).
 - Report: `docs/phase4_report.md`.
+
+## Phase 5: PLD, faster verify, prefix bank, CPU vision sidecar, long context (DONE; speed goal met up to cyber/copy, not at ≥ 64K)
+- PLD (`--spec pld|dflash2+pld|mtp+pld`): n-gram lookup, confidence classes, rate-based cycle choice. Lossless: spec gate 38/38 and stress 40/40 are tokens + final state IDENTICAL to spec-off (coverage 144/144).
+- Lossless speed work:
+  - multi-row verify kernels `hc_up_mix_v` / `gdn_rec_v` (M=8: 36.7 → 27.6 µs and 74.4 → 34.5 µs);
+  - hot KV clamped to the context (+407 slots at 4K);
+  - draft head over ids < 100,000 with a full-vocab fallback;
+  - clamped adaptive-width timing.
+- Rejected: hipGraph (≤ 0.5 %), router prefetch, LFU (BLOCKERS B5.1–B5.4).
+- Prefix bank (`--prefix-bank DIR`, off by default): token-hash radix tree, RAM + NVMe nodes in native dtypes, hashed, whole-node LRU cap. The gate passes (15 restored == fresh byte-identical, partial/branch/tiers/contiguous/spec, corruption refused).
+- CPU vision sidecar (`scripts/vision_sidecar.py` → `quasar --mm`):
+  - 0 VRAM; per-token cos ≥ 0.9999999992 vs transformers FP32; correct end-to-end image description;
+  - PLD with `--mm` token-identical to off; model drafters refused (B5.5).
+- 256K needle (bank): 4/4 recalled at 5/35/65/95 %. Restored == fresh byte-identical. Prefill 904 s, restore 5.2 GiB in 4.7–17 s. VRAM 15.49 GiB, MemAvailable min 6.1 GiB, cold tier used.
+  - The first attempt with the automatic warm cap thrashed during the bank save and was stopped (B5.6). It passed with `--kv-warm-mib 3072`.
+- 1M smoke (`--max-ctx 1048576`, 719,987-token prompt):
+  - prefill 52.8 min; decode 30.3 tok/s (dflash2); needle recalled;
+  - VRAM 15.49 GiB; MemAvailable min 6.2 GiB; cold writes 13.7 GiB;
+  - no thermal pause.
+- Best-mode tok/s (off ≈ 42): prose 60.5 (mtp), code 75.5 (dflash2+pld), cyber 67.7 (mtp+pld), copy 117.7 (dflash2+pld), 64K 55.1 (mtp+pld).
+- Kernel tests 73/73. P3 identity 40/40. `run_all_gates.sh` all green, with artifacts byte-identical to Phase 4 (the §8.2 item is unchanged).
+- Report: `docs/phase5_report.md`. Blockers: `BLOCKERS.md`.

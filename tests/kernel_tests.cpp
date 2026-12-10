@@ -248,6 +248,71 @@ void test_hc() {
     (void)hipFree(p);
 }
 
+// ------------------------------------------------------------------ Phase 5: verify-row kernels == Phase-4 kernels
+void test_verify_kernels() {
+  {  // HC mixer, 2 <= M <= 8: hc_up_mix_v_k vs hc_up_mix_pre_k<8> (both on the precomputed silu path) and vs M x 1
+    const int Mmax = 8;
+    auto nh = randf(size_t(Mmax) * kWidth), ddh = randf(size_t(Mmax) * 264, 3.0f);
+    auto up = randbf(size_t(kWidth) * kHcLow);
+    bf16* dup = dB(up);
+    float *n = dF(nh), *dd = dF(ddh), *mixed = dalloc<float>(size_t(Mmax) * kHidden),
+          *io = dalloc<float>(size_t(Mmax) * kHc), *act = dalloc<float>(size_t(Mmax) * kHcLow);
+    bool ok_old = true, ok_one = true;
+    std::vector<float> one_m(size_t(Mmax) * kHidden), one_i(size_t(Mmax) * kHc);
+    for (int m = 0; m < Mmax; ++m) {
+      k::hc_up_mix(dd + size_t(m) * 264, 264, dup, n + size_t(m) * kWidth, kWidth, mixed, kHidden, io, 1, S);
+      auto a = host(mixed, kHidden), b = host(io, kHc);
+      std::copy(a.begin(), a.end(), one_m.begin() + size_t(m) * kHidden);
+      std::copy(b.begin(), b.end(), one_i.begin() + size_t(m) * kHc);
+    }
+    for (int M = 2; M <= 8; ++M) {
+      k::set_hc_verify(false);
+      k::hc_up_mix(dd, 264, dup, n, kWidth, mixed, kHidden, io, M, S, act);
+      auto om = host(mixed, size_t(M) * kHidden), oi = host(io, size_t(M) * kHc);
+      k::set_hc_verify(true);
+      HIP_CHECK(hipMemset(mixed, 0, size_t(Mmax) * kHidden * 4));
+      HIP_CHECK(hipMemset(io, 0, size_t(Mmax) * kHc * 4));
+      k::hc_up_mix(dd, 264, dup, n, kWidth, mixed, kHidden, io, M, S, act);
+      auto vm = host(mixed, size_t(M) * kHidden), vi = host(io, size_t(M) * kHc);
+      ok_old &= same(om, vm) && same(oi, vi);
+      ok_one &= same_rows(vm, 0, one_m, 0, size_t(M) * kHidden) && same_rows(vi, 0, one_i, 0, size_t(M) * kHc);
+    }
+    check("hc_up_mix_v (verify rows, M = 2..8) == Phase-4 hc_up_mix_pre<8>", ok_old);
+    check("hc_up_mix_v (verify rows, M = 2..8) == M single-row calls", ok_one);
+    for (void* p : {(void*)dup, (void*)n, (void*)dd, (void*)mixed, (void*)io, (void*)act}) (void)hipFree(p);
+  }
+  {  // GDN recurrence: gdn_rec_v_k vs gdn_rec_k for M = 1..8 (and 16, 64), in place and out of place
+    const int ldp = kGdnQkv + kGdnZ + 2 * kGdnVH, Mmax = 64;
+    auto Ph = randf(size_t(Mmax) * ldp), Ch = randf(size_t(Mmax) * kGdnQkv);
+    auto S0 = randf(size_t(kGdnVH) * kGdnDK * kGdnDV, 0.05f);
+    auto Al = randbf(kGdnVH, 0.5f), dt = randbf(kGdnVH, 0.5f), gw = randbf(kGdnDV, 0.3f);
+    float *P = dF(Ph), *C = dF(Ch), *St = dalloc<float>(S0.size()), *St2 = dalloc<float>(S0.size());
+    float* Y = dalloc<float>(size_t(Mmax) * kGdnZ);
+    bf16 *dAl = dB(Al), *ddt = dB(dt), *dgw = dB(gw);
+    bool ok = true, ok_oop = true;
+    for (int M : {1, 2, 3, 4, 5, 6, 7, 8, 16, 64}) {
+      k::set_gdn_verify(false);
+      upload(St, S0);
+      k::gdn_recurrent(C, P, ldp, St, dAl, ddt, dgw, Y, M, S);
+      auto y0 = host(Y, size_t(M) * kGdnZ), s0 = host(St, S0.size());
+      k::set_gdn_verify(true);
+      k::set_gdn_verify_min(1);
+      upload(St, S0);
+      HIP_CHECK(hipMemset(Y, 0, size_t(Mmax) * kGdnZ * 4));
+      k::gdn_recurrent(C, P, ldp, St, dAl, ddt, dgw, Y, M, S);
+      ok &= same(y0, host(Y, size_t(M) * kGdnZ)) && same(s0, host(St, S0.size()));
+      upload(St, S0);
+      k::gdn_recurrent(C, P, ldp, St, dAl, ddt, dgw, Y, M, S, St2);
+      ok_oop &= same(y0, host(Y, size_t(M) * kGdnZ)) && same(s0, host(St2, S0.size())) && same(S0, host(St, S0.size()));
+      k::set_gdn_verify_min(1);
+    }
+    check("gdn_rec_v (1024-thread verify kernel) == Phase-4 gdn_rec, M = 1..8, 16, 64 (outputs + FP32 state)", ok);
+    check("gdn_rec_v out of place: outputs + state == in place, input state untouched", ok_oop);
+    for (void* p : {(void*)P, (void*)C, (void*)St, (void*)St2, (void*)Y, (void*)dAl, (void*)ddt, (void*)dgw})
+      (void)hipFree(p);
+  }
+}
+
 // ------------------------------------------------------------------ GDN conv + recurrence (stateful)
 void test_gdn() {
   const int ldp = kGdnQkv + kGdnZ + 2 * kGdnVH, Mmax = 64;
@@ -320,6 +385,36 @@ void test_qsa() {
                 same(r1, host(f.rawk, size_t(fcap) * 4 * kIdxD)) && same(b1, host(f.bk, size_t(fcap) * kIdxD));
     }
   check("qsa_prep + idx_blockkey: M rows == single rows (q, gate, iq, K/V units, raw keys, block keys)", ok_all);
+  {  // Phase 5 multimodal RoPE: a position table with t = h = w (text) or an empty table + delta 0 == the 1-D path
+    const int M = 64, pos0 = 5;
+    std::vector<int> tab(size_t(pos0 + M) * 3);
+    for (int p = 0; p < pos0 + M; ++p) tab[3 * p] = tab[3 * p + 1] = tab[3 * p + 2] = p;
+    int* dtab = dalloc<int>(tab.size());
+    upload(dtab, tab);
+    auto run = [&](const int* rp, int rn) {
+      zero_f();
+      k::QsaFrontier f2 = f;
+      f2.rpos = rp;
+      f2.rpos_n = rn;
+      f2.rpos_delta = 0;
+      k::qsa_prep(P, ldp, dqn, dkn, diqn, pos0, M, q, g, iq, f2, S);
+      k::idx_blockkey(dikn, pos0 / 4, (pos0 + M) / 4 - pos0 / 4, f2, S);
+      auto a = host(q, size_t(M) * 4096), b = host(iq, size_t(M) * 512);
+      auto c = host(f.units, size_t(fcap) * k::kUnitBytes);
+      auto d = host(f.bk, size_t(fcap) * kIdxD);
+      a.insert(a.end(), b.begin(), b.end());
+      std::vector<float> cu(c.size() / 4);
+      std::memcpy(cu.data(), c.data(), c.size());
+      a.insert(a.end(), cu.begin(), cu.end());
+      for (auto v : d) a.push_back(float(v));
+      return a;
+    };
+    const auto base = run(nullptr, 0);
+    check("qsa_prep + idx_blockkey multimodal RoPE: text table (t = h = w = pos) == 1-D positions",
+          same(base, run(dtab, pos0 + M)));
+    check("qsa_prep + idx_blockkey multimodal RoPE: empty table, delta 0 == 1-D positions", same(base, run(dtab, 0)));
+    (void)hipFree(dtab);
+  }
 
   // ---- indexer scores + exact top-512: M rows vs single rows; committed + frontier block keys; ties
   {
@@ -993,6 +1088,7 @@ int main(int argc, char** argv) {
   }
   test_gemv();
   test_hc();
+  test_verify_kernels();
   test_gdn();
   test_qsa();
   test_moe();
