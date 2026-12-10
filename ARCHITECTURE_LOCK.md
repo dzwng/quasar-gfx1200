@@ -217,3 +217,17 @@ A disagreement explained by neither is a bug. Phase 2: all 3 explained (1 by (a)
    be removed before the server phase.
 8. Thermal rule: `scripts/safe_run.sh` pauses the workload (SIGSTOP) at >= 90 C on the hottest GPU0 sensor and resumes
    at <= 78 C. Pausing is numerically inert. Long runs must go through `safe_run.sh`.
+
+## 10. Phase 4 amendments (measured)
+
+1. DFlash2 tap = mean of the 4 hyper-connection streams (2048 wide, no norm) after layers 19/23/27/31/35. Chosen by
+   measured acceptance; the tap only affects draft quality, never output.
+2. Speculation exactness contract: verify rows go through the same kernels as plain decode; GDN/conv/PLE states are
+   written out of place during verify; on partial accept the kept rows are replayed, then KV/indexer rollback+commit.
+   One seeded RNG draw per emitted token makes spec on == spec off at any temperature for the same `--seed`.
+3. Measured (256 tok, T=0): off 41.5–42.5 tok/s; dflash2 51.0 prose / 70.3 code / 59.6 security; mtp 56.0 / 60.3 /
+   58.1. 8-row verify = 45 ms vs 24.9 ms single step. The 80–140 tok/s aim is NOT met; >= 60 only on code.
+4. VRAM peak with DFlash2: 15.49 GiB short, 15.57 GiB at 64K (ceiling 15.6). MTP attends a sliding 512-block window
+   (draft-quality only).
+5. Per-token small transfers use kernels on pinned host memory (`--host-direct`, default on); `hipMemcpyAsync` is no
+   longer on the per-token path.

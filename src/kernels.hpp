@@ -62,10 +62,13 @@ void embed_rows(const bf16* rows /*[M][2048]*/, float* x /*[M][8192]*/, int M, h
 
 // ------------------------------------------------------------------ Gated DeltaNet
 // P[m] = [qkv 8192 | z 4096 | b 32 | a 32] (ld = ldp). Conv over the M tokens in order (state[8192][3]).
-void gdn_conv(const float* P, int ldp, float* state, const bf16* w, float* C /*[M][8192]*/, int M, hipStream_t s);
+// state_out (optional): the final state is written there instead of in place (the input state is only read;
+// Phase-4 verify ping-pong). Arithmetic is identical either way.
+void gdn_conv(const float* P, int ldp, float* state, const bf16* w, float* C /*[M][8192]*/, int M, hipStream_t s,
+              float* state_out = nullptr);
 // Recurrent gated delta rule over the M tokens in order (S [32][128][128] FP32 in/out) + gated RMSNorm.
 void gdn_recurrent(const float* C, const float* P, int ldp, float* S, const bf16* A_log, const bf16* dt_bias,
-                   const bf16* norm_w, float* Y /*[M][4096]*/, int M, hipStream_t s);
+                   const bf16* norm_w, float* Y /*[M][4096]*/, int M, hipStream_t s, float* S_out = nullptr);
 
 // ------------------------------------------------------------------ QSA + indexer
 // Unit = one layer's 4-token block: K [4 tok][2 kvh][256] BF16 (4096 B) then V (4096 B) = 8 KiB.
@@ -159,6 +162,11 @@ void ple_decode(const uint8_t* raw /*[M][16*128]*/, float scale, float* emb /*[M
 // gv[m][s][i] = sigmoid(signed_sqrt(key[m][s] . query[m][s] / sqrt(2048))) * value[m][i]
 void ple_gate(const float* key, const float* query, const float* value, float* gv, int M, hipStream_t s);
 // dilated (3) depthwise conv k=4 over [state(9), gvn] + silu, tokens in order; x[m] += gv + conv
-void ple_conv_add(const float* gvn, float* state, const bf16* w, const float* gv, float* x, int M, hipStream_t s);
+void ple_conv_add(const float* gvn, float* state, const bf16* w, const float* gv, float* x, int M, hipStream_t s,
+                  float* state_out = nullptr);
+// state after the first a rows of a ple_conv_add over gvn (pure copies): last 9 of [state, gvn[0..a-1]]
+void ple_state_roll(const float* state, const float* gvn, float* state_out, int a, hipStream_t s);
+// Phase-4 DFlash2 taps: out[m][0..2047] = mean of the 4 streams of x[m] (ld ldx), out row stride ldo
+void tap_mean(const float* x, int ldx, float* out, int ldo, int M, hipStream_t s);
 
 }  // namespace qsr::k

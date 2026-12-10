@@ -4,14 +4,14 @@
 # expert slots, default policy, next-layer prefetch, hot profile (profiles/bench.qprof, built once by
 # scripts/build_profile.sh, never modified by the bench). Prompts: real distinct text
 # (scripts/long_prompt.sh -> long_text_prompt.py: model-dir docs + Python stdlib sources).
-#   CTXS="4k 64k 256k" (default all)  GEN=128  EXTRA="flags"
+#   CTXS="4k 64k 256k" (default all)  GEN=128  EXTRA="flags"  OUT=dir (default logs/p3/bench)
 # Timing breakdown: every prefill chunk and every 8th decode forward are timed with GPU events
 # (--timing-sample 8; overhead < 1 % of decode). Device VRAM is also sampled with rocm-smi every 2 s.
 # The 256K case runs > 30 min: run this script in the background and watch logs/p3/bench/ctx_256k.log.
 # Output: logs/p3/bench/ctx_<c>.log, vram_<c>.log, summary in logs/p3/bench/summary.log
 set -uo pipefail
 cd "$(dirname "$0")/.."
-D=logs/p3/bench; mkdir -p "$D"
+D="${OUT:-logs/p3/bench}"; mkdir -p "$D"   # OUT: Phase-4 runs write elsewhere (logs/p4/...)
 GEN="${GEN:-128}"
 PROF=profiles/bench.qprof
 [ -f "$PROF" ] || scripts/build_profile.sh "$PROF" 96 > "$D/build_profile.log" 2>&1

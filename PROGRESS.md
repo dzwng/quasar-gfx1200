@@ -30,3 +30,23 @@
 - Found + fixed a ROCm 7.1 host-heap leak in `hipMemcpyAsync`/events (expert fills are kernel copies now).
 - Gate 2 (`run_all_gates.sh`): all 6 scripts green; replay/audit/gen logs byte-identical to Phase 2; the §8.2 long-case audit item (3/90,690 ≥ 1e-3) is unchanged.
 - Report: `docs/phase3_report.md`.
+
+## Phase 4: Lossless speculative decoding (DFlash2 + native MTP), exact rollback (DONE, speed aim partly met)
+- DFlash2 block drafter: exact BF16, 754 MiB. Native MTP: exact BF16, 1.63 GiB including the 256 BF16 experts, loaded only with `--spec mtp`.
+- One verify forward of M ≤ 8 rows, using the same sampler as spec-off (greedy, or seeded top-k/top-p).
+- Exact rollback:
+  - verify writes the GDN/conv/PLE states out of place;
+  - `accept(a)` replays the kept rows with the same kernels, then swaps;
+  - KV/indexer use monotonic rollback + commit.
+- Tap resolved: the mean of the 4 HC streams after layers 19/23/27/31/35. Measured AL 3.63 against 2.49 / 1.65 for single streams.
+- Gate 1 (`run_spec_gate.sh`): 11/11 token-identical AND final-state byte-identical vs spec-off. Covers prose, code, the 2.6K long prompt, tiny paged tiers, and T=0.7 for both modes.
+- Gate 2 (`run_spec_stress.sh`): 18/18 identical, with corruption and a forced (M, kept) schedule; 144/144 (kept, M, pos mod 4) combinations.
+- Kernel tests 67/67. P3 identity 40/40. `run_all_gates.sh` all green, with artifacts byte-identical to Phase 3 (the §8.2 audit item is unchanged).
+- tok/s, off → dflash2 / mtp:
+  - prose 42.5 → 51.0 / 56.0
+  - code 41.7 → 70.3 / 60.3
+  - cyber 41.5 → 59.6 / 58.1
+  - 64K chat 39.2 → 43.1 / 53.1
+  - a worst-case drafter costs 4 %
+- The ~120 per-token `hipMemcpyAsync` calls were replaced by kernel access to fine-grained pinned memory (`--host-direct`, bit-identical, +1 %).
+- Report: `docs/phase4_report.md`.

@@ -145,12 +145,13 @@ ShardSet::ShardSet(const std::string& dir) {
   if (!d) fail("cannot open model dir " + dir);
   while (dirent* e = readdir(d)) {
     std::string n = e->d_name;
-    if (n.rfind("model-", 0) == 0 && n.size() > 12 && n.substr(n.size() - 12) == ".safetensors")
+    if ((n.rfind("model-", 0) == 0 && n.size() > 12 && n.substr(n.size() - 12) == ".safetensors") ||
+        n == "model.safetensors")  // single-file checkpoints (dflash2/)
       paths_.push_back(dir + "/" + n);
   }
   closedir(d);
   std::sort(paths_.begin(), paths_.end());
-  if (paths_.empty()) fail("no model-*.safetensors in " + dir);
+  if (paths_.empty()) fail("no model-*.safetensors / model.safetensors in " + dir);
   for (size_t si = 0; si < paths_.size(); ++si) {
     Map m;
     m.fd = ::open(paths_[si].c_str(), O_RDONLY);

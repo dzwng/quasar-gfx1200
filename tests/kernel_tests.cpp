@@ -21,6 +21,7 @@
 #include "arena.hpp"
 #include "common.hpp"
 #include "expert_pack.hpp"
+#include "kdraft.hpp"
 #include "kernels.hpp"
 #include "kv_store.hpp"
 
@@ -657,6 +658,197 @@ void test_ple() {
     (void)hipFree(p);
 }
 
+
+// ------------------------------------------------------------------ Phase 4: verify ping-pong + replay, taps, drafts
+void test_spec() {
+  constexpr int kTapWidth = 5 * kHidden;
+  // GDN: an out-of-place verify of M rows leaves the input state untouched and equals the in-place run; replaying
+  // the first a rows from the pre-verify state (Engine::accept) == a tokens decoded one at a time.
+  const int ldp = kGdnQkv + kGdnZ + 2 * kGdnVH, Mmax = 8;
+  auto Ph = randf(size_t(Mmax) * ldp);
+  auto S0 = randf(size_t(kGdnVH) * kGdnDK * kGdnDV, 0.05f), c0 = randf(size_t(kGdnQkv) * 3);
+  auto cw = randbf(size_t(kGdnQkv) * kConvK, 0.3f), Al = randbf(kGdnVH, 0.5f), dt = randbf(kGdnVH, 0.5f),
+       gw = randbf(kGdnDV, 0.3f);
+  float *P = dF(Ph), *St = dalloc<float>(S0.size()), *cs = dalloc<float>(c0.size());
+  float *St2 = dalloc<float>(S0.size()), *cs2 = dalloc<float>(c0.size());
+  float *C = dalloc<float>(size_t(Mmax) * kGdnQkv), *Y = dalloc<float>(size_t(Mmax) * kGdnZ);
+  bf16 *dcw = dB(cw), *dAl = dB(Al), *ddt = dB(dt), *dgw = dB(gw);
+  bool ok_full = true, ok_keep = true, ok_rep = true;
+  int cases = 0;
+  for (int M = 1; M <= Mmax; ++M) {
+    upload(St, S0);
+    upload(cs, c0);
+    k::gdn_conv(P, ldp, cs, dcw, C, M, S);
+    k::gdn_recurrent(C, P, ldp, St, dAl, ddt, dgw, Y, M, S);
+    auto sM = host(St, S0.size()), cM = host(cs, c0.size()), yM = host(Y, size_t(M) * kGdnZ);
+    upload(St, S0);
+    upload(cs, c0);
+    k::gdn_conv(P, ldp, cs, dcw, C, M, S, cs2);
+    k::gdn_recurrent(C, P, ldp, St, dAl, ddt, dgw, Y, M, S, St2);
+    ok_full &= same(sM, host(St2, S0.size())) && same(cM, host(cs2, c0.size())) && same(yM, host(Y, size_t(M) * kGdnZ));
+    ok_keep &= same(S0, host(St, S0.size())) && same(c0, host(cs, c0.size()));
+    for (int a = 1; a <= M; ++a) {
+      upload(St2, S0);  // reference: a tokens one at a time, in place
+      upload(cs2, c0);
+      for (int m = 0; m < a; ++m) {
+        k::gdn_conv(P + size_t(m) * ldp, ldp, cs2, dcw, C, 1, S);
+        k::gdn_recurrent(C, P + size_t(m) * ldp, ldp, St2, dAl, ddt, dgw, Y, 1, S);
+      }
+      auto sr = host(St2, S0.size()), cr = host(cs2, c0.size());
+      HIP_CHECK(hipMemset(St2, 0, S0.size() * 4));
+      HIP_CHECK(hipMemset(cs2, 0, c0.size() * 4));
+      k::gdn_conv(P, ldp, cs, dcw, C, a, S, cs2);  // replay from the untouched pre-verify state
+      k::gdn_recurrent(C, P, ldp, St, dAl, ddt, dgw, Y, a, S, St2);
+      ok_rep &= same(sr, host(St2, S0.size())) && same(cr, host(cs2, c0.size()));
+      ++cases;
+    }
+  }
+  check("gdn out-of-place (verify) == in-place, M = 1..8", ok_full);
+  check("gdn out-of-place: pre-verify state untouched", ok_keep);
+  check("gdn replay of a rows (accept) == a single-token steps, all " + std::to_string(cases) + " (M, a)", ok_rep);
+  for (void* p : {(void*)P, (void*)St, (void*)cs, (void*)St2, (void*)cs2, (void*)C, (void*)Y, (void*)dcw, (void*)dAl,
+                  (void*)ddt, (void*)dgw})
+    (void)hipFree(p);
+
+  // PLE conv: out-of-place == in-place; ple_state_roll(a) == the state after a rows
+  {
+    auto gvnh = randf(size_t(Mmax) * kWidth), gvh = randf(size_t(Mmax) * kWidth), xh = randf(size_t(Mmax) * kWidth),
+         st0 = randf(size_t(kPleState) * kWidth);
+    auto pw = randbf(size_t(kWidth) * 4, 0.3f);
+    float *gvn = dF(gvnh), *gv = dF(gvh), *x = dalloc<float>(xh.size()), *st = dalloc<float>(st0.size()),
+          *st2 = dalloc<float>(st0.size());
+    bf16* dpw = dB(pw);
+    bool ok_o = true, ok_r = true;
+    for (int M = 1; M <= Mmax; ++M) {
+      upload(x, xh);
+      upload(st, st0);
+      k::ple_conv_add(gvn, st, dpw, gv, x, M, S);
+      auto xr = host(x, size_t(M) * kWidth), sr = host(st, st0.size());
+      upload(x, xh);
+      upload(st, st0);
+      k::ple_conv_add(gvn, st, dpw, gv, x, M, S, st2);
+      ok_o &= same(xr, host(x, size_t(M) * kWidth)) && same(sr, host(st2, st0.size())) && same(st0, host(st, st0.size()));
+      for (int a = 1; a <= M; ++a) {
+        upload(x, xh);
+        upload(st, st0);
+        k::ple_conv_add(gvn, st, dpw, gv, x, a, S);
+        auto sa = host(st, st0.size());
+        upload(st, st0);
+        HIP_CHECK(hipMemset(st2, 0, st0.size() * 4));
+        k::ple_state_roll(st, gvn, st2, a, S);
+        ok_r &= same(sa, host(st2, st0.size()));
+      }
+    }
+    check("ple_conv_add out-of-place == in-place (input state untouched)", ok_o);
+    check("ple_state_roll(a) == state after a rows, all (M, a)", ok_r);
+    for (void* p : {(void*)gvn, (void*)gv, (void*)x, (void*)st, (void*)st2, (void*)dpw}) (void)hipFree(p);
+  }
+
+  // taps: mean of the 4 streams, exact expression, M rows == single rows
+  {
+    const int M = 64;
+    auto xh = randf(size_t(M) * kWidth);
+    float *x = dF(xh), *o = dalloc<float>(size_t(M) * kTapWidth), *o1 = dalloc<float>(size_t(M) * kTapWidth);
+    k::tap_mean(x, kWidth, o + kHidden, kTapWidth, M, S);
+    for (int m = 0; m < M; ++m) k::tap_mean(x + size_t(m) * kWidth, kWidth, o1 + size_t(m) * kTapWidth + kHidden, kTapWidth, 1, S);
+    auto a = host(o, size_t(M) * kTapWidth), b = host(o1, size_t(M) * kTapWidth);
+    bool exact = true;
+    for (int m = 0; m < M; ++m)
+      for (int i = 0; i < kHidden; ++i) {
+        const float* r = xh.data() + size_t(m) * kWidth;
+        const float v = (((r[i] + r[kHidden + i]) + r[2 * kHidden + i]) + r[3 * kHidden + i]) * 0.25f;
+        exact &= a[size_t(m) * kTapWidth + kHidden + i] == v;
+      }
+    check("tap_mean: M rows == single rows", same(a, b));
+    check("tap_mean: exact (((x0+x1)+x2)+x3)*0.25", exact);
+    (void)hipFree(x); (void)hipFree(o); (void)hipFree(o1);
+  }
+
+  // draft kernels (affect only proposals): rms rows, conv, top-K, BF16 experts
+  {
+    const int M = 8;
+    auto xh = randf(size_t(M) * kWidth);
+    auto w = randbf(kWidth, 0.2f);
+    float *x = dF(xh), *y = dalloc<float>(size_t(M) * kWidth), *y1 = dalloc<float>(size_t(M) * kWidth);
+    bf16* dw = dB(w);
+    bool ok = true;
+    for (int zc = 0; zc < 2; ++zc)
+      for (int n : {kHidden, kWidth}) {
+        k::rms_rows(x, kWidth, dw, y, kWidth, n, M, zc, kEps, S);
+        for (int m = 0; m < M; ++m)
+          k::rms_rows(x + size_t(m) * kWidth, kWidth, dw, y1 + size_t(m) * kWidth, kWidth, n, 1, zc, kEps, S);
+        ok &= same(host(y, size_t(M) * kWidth), host(y1, size_t(M) * kWidth));
+      }
+    check("rms_rows (draft norms): M rows == single rows", ok);
+    // DFlash2 conv vs a host replica of the same expression order
+    auto dyn = randf(size_t(M) * 512), res = randf(size_t(M) * kHidden);
+    auto base = randbf(size_t(2) * kHidden, 0.5f);
+    float *ddyn = dF(dyn), *dres = dF(res);
+    bf16* dbase = dB(base);
+    k::df2_conv(x, ddyn, 512, 256, dbase, dres, y, M, S);
+    auto g = host(y, size_t(M) * kHidden);
+    bool cex = true;
+    for (int r = 0; r < M; ++r)
+      for (int i = 0; i < kHidden; ++i) {
+        const float x0 = xh[size_t(r) * kHidden + i], x1 = r ? xh[size_t(r - 1) * kHidden + i] : 0.f;
+        const float* d = dyn.data() + size_t(r) * 512 + 256;
+        float c = 0.f;
+        c = c + bf2f(base[i]) * x0;
+        c = c + d[i >> 4] * x0;
+        c = c + bf2f(base[kHidden + i]) * x1;
+        c = c + d[128 + (i >> 4)] * x1;
+        cex &= g[size_t(r) * kHidden + i] == res[size_t(r) * kHidden + i] + c;
+      }
+    check("df2_conv == host replica (bitwise)", cex);
+    // top-16 over the vocabulary with planted ties
+    const int R = 7;
+    auto L = randf(size_t(R) * kVocab);
+    for (int r = 0; r < R; ++r) {
+      L[size_t(r) * kVocab + 1000] = 9.f;
+      L[size_t(r) * kVocab + 5] = 9.f;
+      L[size_t(r) * kVocab + 200000] = 9.f;
+    }
+    float* dL = dF(L);
+    void* scr = dalloc<uint8_t>(k::topk_scratch_bytes(R, kVocab));
+    float* tv = dalloc<float>(size_t(R) * k::kTopKMax);
+    int* ti = dalloc<int>(size_t(R) * k::kTopKMax);
+    k::topk_rows(dL, kVocab, kVocab, R, 16, scr, tv, ti, S);
+    auto hv = host(tv, size_t(R) * 16);
+    auto hi = host(ti, size_t(R) * 16);
+    bool tk = true;
+    for (int r = 0; r < R; ++r) {
+      std::vector<int> id(kVocab);
+      std::iota(id.begin(), id.end(), 0);
+      const float* lr = L.data() + size_t(r) * kVocab;
+      std::partial_sort(id.begin(), id.begin() + 16, id.end(),
+                        [&](int a, int b) { return lr[a] > lr[b] || (lr[a] == lr[b] && a < b); });
+      for (int j = 0; j < 16; ++j) tk &= hi[size_t(r) * 16 + j] == id[j] && hv[size_t(r) * 16 + j] == lr[id[j]];
+    }
+    check("topk_rows: exact top-16 (ties -> lower id) per row", tk);
+    // BF16 routed experts: M rows (own expert sets) == single rows
+    const int E = 4;
+    auto Wgu = randbf(size_t(E) * 1024 * kHidden, 0.03f), Wd = randbf(size_t(E) * kHidden * 512, 0.03f);
+    bf16 *dgu = dB(Wgu), *dd = dB(Wd);
+    std::vector<int> sid(size_t(M) * kTopK);
+    for (auto& v : sid) v = int(rng() % E);
+    int* dsid = dalloc<int>(sid.size());
+    upload(dsid, sid);
+    float *H = dalloc<float>(size_t(M) * kTopK * 512), *Ye = dalloc<float>(size_t(M) * kTopK * kHidden);
+    float *H1 = dalloc<float>(size_t(M) * kTopK * 512), *Ye1 = dalloc<float>(size_t(M) * kTopK * kHidden);
+    k::bf16_moe_gateup(dsid, dgu, x, H, M, S);
+    k::bf16_moe_down(dsid, dd, H, Ye, M, S);
+    for (int m = 0; m < M; ++m) {
+      k::bf16_moe_gateup(dsid + m * kTopK, dgu, x + size_t(m) * kHidden, H1 + size_t(m) * kTopK * 512, 1, S);
+      k::bf16_moe_down(dsid + m * kTopK, dd, H1 + size_t(m) * kTopK * 512, Ye1 + size_t(m) * kTopK * kHidden, 1, S);
+    }
+    check("bf16_moe (MTP experts): M rows == single rows",
+          same(host(Ye, size_t(M) * kTopK * kHidden), host(Ye1, size_t(M) * kTopK * kHidden)));
+    for (void* p : {(void*)x, (void*)y, (void*)y1, (void*)dw, (void*)ddyn, (void*)dres, (void*)dbase, (void*)dL, scr,
+                    (void*)tv, (void*)ti, (void*)dgu, (void*)dd, (void*)dsid, (void*)H, (void*)Ye, (void*)H1, (void*)Ye1})
+      (void)hipFree(p);
+  }
+}
+
 // ------------------------------------------------------------------ KvStore paged vs contiguous
 void test_kv(const std::string& cold_dir, bool warm_direct) {
   const std::string tag = warm_direct ? "kv[warm-direct]: " : "kv[tier-1 fill, Phase 2]: ";
@@ -805,6 +997,7 @@ int main(int argc, char** argv) {
   test_qsa();
   test_moe();
   test_ple();
+  test_spec();
   test_kv(cold_dir, true);
   test_kv(cold_dir, false);
   std::printf("kernel_tests: %d passed, %d failed -> %s\n", n_pass, n_fail, n_fail ? "FAIL" : "PASS");

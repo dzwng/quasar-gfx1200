@@ -7,7 +7,11 @@
 #include <sstream>
 #include <vector>
 
+#include "dflash2.hpp"
 #include "engine.hpp"
+#include "mtp.hpp"
+#include "sampler.hpp"
+#include "spec.hpp"
 
 using namespace qsr;
 
@@ -71,16 +75,7 @@ long proc_kb(const char* key) {
   return -1;
 }
 
-int argmax(const float* x, int n, float* margin) {
-  int b = 0;
-  for (int i = 1; i < n; ++i)
-    if (x[i] > x[b]) b = i;  // ties -> lower index
-  float second = -INFINITY;
-  for (int i = 0; i < n; ++i)
-    if (i != b && x[i] > second) second = x[i];
-  if (margin) *margin = x[b] - second;
-  return b;
-}
+int argmax(const float* x, int n, float* margin) { return argmax_margin(x, n, margin); }
 
 bool finite_all(const float* x, size_t n) {
   for (size_t i = 0; i < n; ++i)
@@ -112,6 +107,11 @@ void usage() {
                "            [--reserve-mib N (800)] [--vram-ceiling-mib N (15974)] [--vram-margin-mib N (150)]\n"
                "  host    : [--host-reserve-mib N (2048)] [--arena-threads N] [--arena-buffered]\n"
                "            [--arena-pageable-layers N] [--arena-verify N]  (byte-compare N records with the checkpoint)\n"
+               "  sampling: [--temperature T (0 = greedy)] [--top-k N (20)] [--top-p P (0.95)] [--seed S]\n"
+               "  spec    : [--spec off|dflash2|mtp] [--spec-k N (7)] [--spec-widths 1,2,..] (forced pattern)\n"
+               "            [--spec-probe N (8)] [--spec-debug-corrupt P] [--spec-debug-seed S]\n"
+               "            [--spec-debug-oracle IDS] (stress: forced (M, kept) schedule from the spec-off output) [--mtp-hnorm full|stream]\n"
+               "  transfer: [--host-direct on|off]  (kernels read/write small pinned host buffers directly; off = hipMemcpyAsync)\n"
                "  misc    : [--model DIR] [--ple uring|pread] [--ple-prefetch on|off] [--timing] [--timing-sample N]\n"
                "            [--quiet]\n");
 }
@@ -128,6 +128,10 @@ int main(int argc, char** argv) {
     std::string tokens_path, dump_path, out_tokens, logits_path, state_path, pstate_path, dec_path;
     int gen = 0, dump_from = 0, chunk = 512;
     bool stop = true, repeat = false;
+    SamplerConfig scfg;
+    SpecConfig spc;
+    std::string spec_mode = "off";
+    bool reserve_set = false, mtp_stream = false;
     for (int i = 1; i < argc; ++i) {
       std::string a = argv[i];
       auto next = [&]() -> std::string {
@@ -159,7 +163,28 @@ int main(int argc, char** argv) {
       else if (a == "--expert-profile") cfg.expert_profile = next();
       else if (a == "--no-preload") cfg.preload = false;
       else if (a == "--no-profile-save") profile_save = false;
-      else if (a == "--reserve-mib") cfg.vram_reserve_mib = std::stod(next());
+      else if (a == "--reserve-mib") { cfg.vram_reserve_mib = std::stod(next()); reserve_set = true; }
+      else if (a == "--temperature") scfg.temperature = std::stof(next());
+      else if (a == "--top-k") scfg.top_k = std::stoi(next());
+      else if (a == "--top-p") scfg.top_p = std::stof(next());
+      else if (a == "--seed") scfg.seed = std::stoull(next());
+      else if (a == "--spec") {
+        spec_mode = next();
+        if (spec_mode != "off" && spec_mode != "dflash2" && spec_mode != "mtp") fail("--spec off|dflash2|mtp");
+      } else if (a == "--spec-k") spc.max_k = std::stoi(next());
+      else if (a == "--spec-probe") spc.probe_every = std::stoi(next());
+      else if (a == "--spec-widths") {
+        std::stringstream ss(next());
+        std::string tok;
+        while (std::getline(ss, tok, ',')) spc.widths.push_back(std::stoi(tok));
+      } else if (a == "--spec-debug-corrupt") spc.corrupt = std::stod(next());
+      else if (a == "--spec-debug-oracle") spc.oracle = read_ids(next());
+      else if (a == "--spec-debug-seed") spc.debug_seed = std::stoull(next());
+      else if (a == "--mtp-hnorm") {
+        const std::string v = next();
+        if (v != "full" && v != "stream") fail("--mtp-hnorm full|stream");
+        mtp_stream = v == "stream";
+      }
       else if (a == "--vram-ceiling-mib") cfg.vram_ceiling_mib = std::stod(next());
       else if (a == "--vram-margin-mib") cfg.vram_margin_mib = std::stod(next());
       else if (a == "--host-reserve-mib") cfg.host_reserve_mib = std::stod(next());
@@ -187,6 +212,7 @@ int main(int argc, char** argv) {
       else if (a == "--kv-cold-dir") cfg.kv.cold_dir = next();
       else if (a == "--kv-stage-units") cfg.kv.stage_units = std::stoi(next());
       else if (a == "--host-staging") cfg.host_staging_only = true;
+      else if (a == "--host-direct") cfg.host_direct = next() != "off";
       else if (a == "--kv-warm-direct") cfg.kv.warm_direct = next() != "off";
       else if (a == "-h" || a == "--help") { usage(); return 0; }
       else { usage(); fail("unknown argument " + a); }
@@ -197,6 +223,22 @@ int main(int argc, char** argv) {
     if (int(prompt.size()) + gen > cfg.max_ctx) fail("prompt + gen exceeds --max-ctx");
     chunk = std::max(1, chunk);
     cfg.max_rows = chunk;
+    const bool spec_on = spec_mode != "off";
+    std::unique_ptr<Drafter> drafter;
+    if (spec_on) {
+      if (!dump_path.empty() || repeat) fail("--spec: --dump-layers / --repeat-gen are spec-off tools");
+      cfg.spec = true;
+      if (!reserve_set) cfg.vram_reserve_mib = 128.0;  // the drafter is allocated before the slot cache is sized
+      cfg.before_cache = [&](Engine& e) {
+        if (spec_mode == "dflash2") {
+          drafter = std::make_unique<Dflash2>(e);
+          e.set_taps(true);
+        } else {
+          drafter = std::make_unique<Mtp>(e, mtp_stream);
+        }
+      };
+    }
+    Sampler sampler(scfg);
 
     HIP_CHECK(hipSetDevice(0));
     const double vram0 = vram_used_gib();
@@ -230,6 +272,11 @@ int main(int argc, char** argv) {
                 cfg.miss_group, s0.vram_used_before_slots_gib, s0.copy_stream_mib, cfg.vram_reserve_mib,
                 cfg.vram_ceiling_mib, cfg.vram_margin_mib, eng.cache().resident_count());
     std::printf("[quasar] KV %s\n", eng.kv().describe().c_str());
+    if (drafter)
+      std::printf("[spec] mode %s: %s; max k %d, widths %s, corrupt %.3f; sampling T=%.3f top-k %d top-p %.3f seed %llu\n",
+                  spec_mode.c_str(), drafter->describe().c_str(), spc.max_k,
+                  spc.widths.empty() ? "adaptive" : "forced", spc.corrupt, scfg.temperature, scfg.top_k, scfg.top_p,
+                  (unsigned long long)scfg.seed);
     std::printf("[quasar] VRAM engine arena %.3f GiB:", gib(eng.arena().total()));
     for (auto& c : eng.arena().by_category()) std::printf(" %s=%.1fMiB", c.first.c_str(), mib(c.second));
     double vram_peak = vram_used_gib();
@@ -264,6 +311,15 @@ int main(int argc, char** argv) {
         i += n;
         if (dumping && i == prompt.size()) logits = logits + (n - 1) * kVocab;
       }
+    } else if (drafter) {  // chunked prefill; the drafter consumes each chunk (taps / final residuals)
+      for (size_t i = 0; i < prompt.size(); i += size_t(chunk)) {
+        const int n = int(std::min<size_t>(size_t(chunk), prompt.size() - i));
+        const bool last = i + size_t(n) == prompt.size();
+        logits = eng.forward(prompt.data() + i, n, last ? 1 : 0);
+        eng.commit(eng.n_total());
+        drafter->prefill_chunk(eng, prompt.data(), int(prompt.size()), int(i), n);
+      }
+      HIP_CHECK(hipStreamSynchronize(eng.stream()));
     } else {
       logits = eng.prefill(prompt, chunk);
     }
@@ -287,7 +343,8 @@ int main(int argc, char** argv) {
       const float* lg = first_logits.data();
       for (int g = 0; g < gen; ++g) {
         float margin = 0.f;
-        const int nxt = argmax(lg, kVocab, &margin);
+        int nxt = argmax(lg, kVocab, &margin);
+        if (!sampler.greedy()) nxt = sampler.sample(lg, kVocab);
         out.push_back(nxt);
         mg.push_back(margin);
         if ((stop && (nxt == 248046 || nxt == 248044)) || g == gen - 1) break;
@@ -303,6 +360,7 @@ int main(int argc, char** argv) {
     std::vector<int> genB;
     std::vector<float> mB;
     double tA = 0, tB = 0;
+    SpecStats sstats;
     EngineStats sA{}, sB{};
     if (repeat) {
       // pass A: uncommitted rows (frontier only), then exact rollback; pass B: committed, must be bit-identical
@@ -317,6 +375,9 @@ int main(int argc, char** argv) {
       sB = eng.stats();
       tA = std::chrono::duration<double>(a1 - a0).count();
       tB = std::chrono::duration<double>(a2 - a1).count();
+    } else if (drafter) {
+      spec_generate(eng, *drafter, sampler, spc, first_logits.data(), int(prompt.size()), gen, stop, generated, margins,
+                    sstats);
     } else {
       gen_loop(true, generated, margins, hashA, lw.get(), dw.get());
     }
@@ -343,6 +404,8 @@ int main(int argc, char** argv) {
       for (size_t i = 0; i < seq.size(); ++i) o << seq[i] << (i + 1 < seq.size() ? " " : "\n");
     }
     if (!state_path.empty()) eng.dump_state(state_path);
+    if (drafter) std::printf("%s", spec_report(sstats).c_str());
+    if (!sampler.greedy()) std::printf("[quasar] sampler draws %llu\n", (unsigned long long)sampler.draws());
     if (!dec_path.empty()) {
       eng.write_decisions(dec_path);
       std::printf("[quasar] decisions: %zu positions -> %s\n", eng.decisions().size(), dec_path.c_str());

@@ -27,8 +27,9 @@ __device__ __forceinline__ float rope_at(const float* v, int d, int pos) {
 // ------------------------------------------------------------------ GDN
 constexpr int kLdpQkv = 0, kLdpZ = kGdnQkv, kLdpB = kGdnQkv + kGdnZ, kLdpA = kLdpB + kGdnVH;
 
-__global__ __launch_bounds__(256) void gdn_conv_k(const float* __restrict__ P, int ldp, float* __restrict__ st,
-                                                  const uint16_t* __restrict__ w, float* __restrict__ C, int M) {
+__global__ __launch_bounds__(256) void gdn_conv_k(const float* __restrict__ P, int ldp, const float* st,
+                                                  float* st_out, const uint16_t* __restrict__ w,
+                                                  float* __restrict__ C, int M) {
   const int c = blockIdx.x * 256 + threadIdx.x;
   float s0 = st[c * 3 + 0], s1 = st[c * 3 + 1], s2 = st[c * 3 + 2];
   const uint2 wv = *reinterpret_cast<const uint2*>(w + c * 4);
@@ -41,19 +42,20 @@ __global__ __launch_bounds__(256) void gdn_conv_k(const float* __restrict__ P, i
     s1 = s2;
     s2 = xc;
   }
-  st[c * 3 + 0] = s0;
-  st[c * 3 + 1] = s1;
-  st[c * 3 + 2] = s2;
+  st_out[c * 3 + 0] = s0;
+  st_out[c * 3 + 1] = s1;
+  st_out[c * 3 + 2] = s2;
 }
 
 // block per value head h, thread j = value dim; S[h][i][j] (i = key dim) in registers across the M tokens.
 __global__ __launch_bounds__(128) void gdn_rec_k(const float* __restrict__ C, const float* __restrict__ P, int ldp,
-                                                 float* __restrict__ S, const uint16_t* __restrict__ A_log,
+                                                 const float* S, float* S_out, const uint16_t* __restrict__ A_log,
                                                  const uint16_t* __restrict__ dt_bias,
                                                  const uint16_t* __restrict__ norm_w, float* __restrict__ Y, int M) {
   __shared__ float qs[kGdnDK], ks[kGdnDK], red[4];
   const int h = blockIdx.x, j = threadIdx.x, kh = h / (kGdnVH / kGdnKH);
-  float* Sh = S + size_t(h) * kGdnDK * kGdnDV;
+  const float* Sh = S + size_t(h) * kGdnDK * kGdnDV;
+  float* Sho = S_out + size_t(h) * kGdnDK * kGdnDV;
   float s[kGdnDK];
 #pragma unroll
   for (int i = 0; i < kGdnDK; ++i) s[i] = Sh[i * kGdnDV + j];
@@ -98,7 +100,7 @@ __global__ __launch_bounds__(128) void gdn_rec_k(const float* __restrict__ C, co
     __syncthreads();
   }
 #pragma unroll
-  for (int i = 0; i < kGdnDK; ++i) Sh[i * kGdnDV + j] = s[i];
+  for (int i = 0; i < kGdnDK; ++i) Sho[i * kGdnDV + j] = s[i];
 }
 
 // ------------------------------------------------------------------ QSA prep
@@ -455,12 +457,13 @@ __global__ void scatter_ints_k(int* base, IntScatter sc, int n) {
 void set_rope_inv_freq(const float* inv32) {
   HIP_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(c_inv_freq), inv32, sizeof(float) * (kRot / 2)));
 }
-void gdn_conv(const float* P, int ldp, float* state, const bf16* w, float* C, int M, hipStream_t s) {
-  gdn_conv_k<<<kGdnQkv / 256, 256, 0, s>>>(P, ldp, state, w, C, M);
+void gdn_conv(const float* P, int ldp, float* state, const bf16* w, float* C, int M, hipStream_t s,
+              float* state_out) {
+  gdn_conv_k<<<kGdnQkv / 256, 256, 0, s>>>(P, ldp, state, state_out ? state_out : state, w, C, M);
 }
 void gdn_recurrent(const float* C, const float* P, int ldp, float* S, const bf16* A_log, const bf16* dt_bias,
-                   const bf16* norm_w, float* Y, int M, hipStream_t s) {
-  gdn_rec_k<<<kGdnVH, kGdnDV, 0, s>>>(C, P, ldp, S, A_log, dt_bias, norm_w, Y, M);
+                   const bf16* norm_w, float* Y, int M, hipStream_t s, float* S_out) {
+  gdn_rec_k<<<kGdnVH, kGdnDV, 0, s>>>(C, P, ldp, S, S_out ? S_out : S, A_log, dt_bias, norm_w, Y, M);
 }
 void qsa_prep(const float* P, int ldp, const bf16* q_norm, const bf16* k_norm, const bf16* idx_qln, int pos0, int M,
               float* q, float* gate, float* iq, QsaFrontier f, hipStream_t s) {

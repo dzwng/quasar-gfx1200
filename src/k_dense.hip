@@ -384,8 +384,9 @@ __global__ __launch_bounds__(256) void ple_gate_k(const float* __restrict__ key,
   for (int i = t; i < kHidden; i += 256) o[i] = sig * v[i];
 }
 // thread per channel; tokens in order; state [9][8192]
-__global__ void ple_conv_add_k(const float* __restrict__ gvn, float* __restrict__ st, const uint16_t* __restrict__ w,
-                               const float* __restrict__ gv, float* __restrict__ x, int M) {
+__global__ void ple_conv_add_k(const float* __restrict__ gvn, const float* st, float* st_out,
+                               const uint16_t* __restrict__ w, const float* __restrict__ gv, float* __restrict__ x,
+                               int M) {
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   float hist[kPleState];
 #pragma unroll
@@ -405,7 +406,30 @@ __global__ void ple_conv_add_k(const float* __restrict__ gvn, float* __restrict_
     hist[kPleState - 1] = cur;
   }
 #pragma unroll
-  for (int t = 0; t < kPleState; ++t) st[t * kWidth + c] = hist[t];
+  for (int t = 0; t < kPleState; ++t) st_out[t * kWidth + c] = hist[t];
+}
+// The PLE conv state after the first a of the rows of a ple_conv_add call: the last 9 of [st(9), gvn rows 0..a-1]
+// (pure copies; the state holds input values only).
+__global__ void ple_state_roll_k(const float* __restrict__ st, const float* __restrict__ gvn, float* __restrict__ st_out,
+                                 int a) {
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  float hist[kPleState];
+#pragma unroll
+  for (int t = 0; t < kPleState; ++t) hist[t] = st[t * kWidth + c];
+  for (int m = 0; m < a; ++m) {
+    const float cur = gvn[size_t(m) * kWidth + c];
+#pragma unroll
+    for (int t = 0; t < kPleState - 1; ++t) hist[t] = hist[t + 1];
+    hist[kPleState - 1] = cur;
+  }
+#pragma unroll
+  for (int t = 0; t < kPleState; ++t) st_out[t * kWidth + c] = hist[t];
+}
+// mean of the 4 residual streams: out[m][i] = (((x0 + x1) + x2) + x3) / 4
+__global__ void tap_mean_k(const float* __restrict__ x, int ldx, float* __restrict__ out, int ldo) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x, m = blockIdx.y;
+  const float* r = x + size_t(m) * ldx;
+  out[size_t(m) * ldo + i] = (((r[i] + r[kHidden + i]) + r[2 * kHidden + i]) + r[3 * kHidden + i]) * 0.25f;
 }
 
 }  // namespace
@@ -452,10 +476,13 @@ void add_norm(float* x, int ldx, const float* out, int ldo, const float* inj, in
 void hc_up_mix(const float* dd, int lddd, const bf16* up, const float* n, int ldn, float* mixed, int ldmix,
                float* inj_out, int M, hipStream_t s, float* act) {
   if (M <= 0) return;
-  if (M > 8 && act) {
+  if (M > 1 && act) {  // Phase 4: also for verify rows (2..8); identical expression, bit-identical (kernel_tests)
     hc_act_k<<<M, kHcLow, 0, s>>>(dd, lddd, act);
-    hc_up_mix_pre_k<16><<<dim3(kHidden / 8, cdiv(M, 16)), 256, 0, s>>>(dd, lddd, act, up, n, ldn, mixed, ldmix,
-                                                                         inj_out, M);
+    if (M > 8)
+      hc_up_mix_pre_k<16><<<dim3(kHidden / 8, cdiv(M, 16)), 256, 0, s>>>(dd, lddd, act, up, n, ldn, mixed, ldmix,
+                                                                           inj_out, M);
+    else
+      hc_up_mix_pre_k<8><<<dim3(kHidden / 8, 1), 256, 0, s>>>(dd, lddd, act, up, n, ldn, mixed, ldmix, inj_out, M);
     return;
   }
   if (M == 1) hc_up_mix_k<1><<<dim3(kHidden / 8, 1), 256, 0, s>>>(dd, lddd, up, n, ldn, mixed, ldmix, inj_out, M);
@@ -480,8 +507,15 @@ void ple_decode(const uint8_t* raw, float scale, float* emb, int M, hipStream_t 
 void ple_gate(const float* key, const float* query, const float* value, float* gv, int M, hipStream_t s) {
   ple_gate_k<<<dim3(kHc, M), 256, 0, s>>>(key, query, value, gv);
 }
-void ple_conv_add(const float* gvn, float* state, const bf16* w, const float* gv, float* x, int M, hipStream_t s) {
-  ple_conv_add_k<<<kWidth / 256, 256, 0, s>>>(gvn, state, w, gv, x, M);
+void ple_conv_add(const float* gvn, float* state, const bf16* w, const float* gv, float* x, int M, hipStream_t s,
+                  float* state_out) {
+  ple_conv_add_k<<<kWidth / 256, 256, 0, s>>>(gvn, state, state_out ? state_out : state, w, gv, x, M);
+}
+void ple_state_roll(const float* state, const float* gvn, float* state_out, int a, hipStream_t s) {
+  ple_state_roll_k<<<kWidth / 256, 256, 0, s>>>(state, gvn, state_out, a);
+}
+void tap_mean(const float* x, int ldx, float* out, int ldo, int M, hipStream_t s) {
+  if (M > 0) tap_mean_k<<<dim3(kHidden / 256, M), 256, 0, s>>>(x, ldx, out, ldo);
 }
 
 }  // namespace qsr::k

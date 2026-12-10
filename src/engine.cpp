@@ -65,6 +65,10 @@ Engine::Engine(const EngineConfig& cfg) : cfg_(cfg) {
   load();
   kv_ = std::make_unique<KvStore>(cfg_.kv, arena_, s_);
   HIP_CHECK(hipDeviceSynchronize());
+  if (cfg_.before_cache) {
+    cfg_.before_cache(*this);
+    HIP_CHECK(hipDeviceSynchronize());
+  }
   init_cache();
   HIP_CHECK(hipDeviceSynchronize());
   st_.load_s = now_s() - t0;
@@ -251,7 +255,16 @@ void Engine::load() {
   embed_rows_dev_ = static_cast<bf16*>(fz(R * kHidden * 2, "activations"));
   Rp_ = f(R * kExperts); pw_ = f(R * kTopK); pswd_ = f(R * kTopK); hcact_ = f(R * kHcLow);
   pids_ = in(R * kTopK); psid_ = in(R * kTopK);
-  taps_dev_ = f(size_t(kMaxLogitRows) * kNumTaps * kWidth);
+  if (cfg_.spec) {
+    auto sp = [&](size_t n) { return static_cast<float*>(fz(n * 4, "spec_state")); };
+    S_alt_ = sp(size_t(kNumGdn) * kGdnVH * kGdnDK * kGdnDV);
+    conv_alt_ = sp(size_t(kNumGdn) * kGdnQkv * 3);
+    ple_alt_ = sp(size_t(kPleState) * kWidth);
+    Pv_ = sp(size_t(kNumGdn) * kMaxVerify * kLdGdn);
+    taps_dev_ = sp(R * kTapWidth);
+  } else {
+    taps_dev_ = f(size_t(kMaxLogitRows) * kTapWidth);
+  }
 
   // ---- host pinned
   auto hp = [&](size_t bytes) {
@@ -259,20 +272,40 @@ void Engine::load() {
     HIP_CHECK(hipHostMalloc(&p, bytes, hipHostMallocDefault));
     return p;
   };
+  // buffers the kernels access directly (host_direct): fine-grained (coherent) so that neither side ever sees a
+  // stale cached line, whatever the fence scopes of the kernel dispatches
+  auto hpc = [&](size_t bytes) {
+    if (!cfg_.host_direct) return hp(bytes);
+    void* p = nullptr;
+    HIP_CHECK(hipHostMalloc(&p, bytes, hipHostMallocMapped | hipHostMallocCoherent));
+    return p;
+  };
   logits_host_ = static_cast<float*>(hp(size_t(kMaxLogitRows) * kVocab * 4));
   resid_host_ = static_cast<float*>(hp(size_t(kMaxLogitRows) * kLayers * kWidth * 4));
-  sid_host_ = static_cast<int*>(hp(R * kTopK * 4));
-  ids_host_ = static_cast<int*>(hp(R * kTopK * 4));
-  sel_host_ = static_cast<int*>(hp(R * kIdxTopBlocks * 4));
+  sid_host_ = static_cast<int*>(hpc(R * kTopK * 4));
+  ids_host_ = static_cast<int*>(hpc(R * kTopK * 4));
+  sel_host_ = static_cast<int*>(hpc(R * kIdxTopBlocks * 4));
   dec_sel_host_ = static_cast<int*>(hp(size_t(kNumQsa) * kIdxTopBlocks * 4));
-  ple_raw_host_ = static_cast<uint8_t*>(hp(R * kPleHeads * kPleRowBytes));
-  embed_rows_host_ = static_cast<uint16_t*>(hp(R * kHidden * 2));
-  psid_host_ = static_cast<int*>(hp(R * kTopK * 4));
+  ple_raw_host_ = static_cast<uint8_t*>(hpc(R * kPleHeads * kPleRowBytes));
+  embed_rows_host_ = static_cast<uint16_t*>(hpc(R * kHidden * 2));
+  psid_host_ = static_cast<int*>(hpc(R * kTopK * 4));
   ple_ids_.resize(R * kPleHeads);
   up_bytes_ = std::max(kUploadBytes, size_t(attn_rows_) * (sizeof(k::AttnRow) + kIdxTopBlocks * 4) +
                                          size_t(kExperts) * sizeof(k::MoeItem) + R * kTopK * 4 + 4096);
+  auto hd = [&](void* h) {
+    void* d = nullptr;
+    HIP_CHECK(hipHostGetDevicePointer(&d, h, 0));
+    return d;
+  };
+  sid_hd_ = static_cast<int*>(hd(sid_host_));
+  ids_hd_ = static_cast<int*>(hd(ids_host_));
+  psid_hd_ = static_cast<int*>(hd(psid_host_));
+  sel_hd_ = static_cast<int*>(hd(sel_host_));
+  ple_raw_hd_ = static_cast<uint8_t*>(hd(ple_raw_host_));
+  embed_rows_hd_ = static_cast<bf16*>(hd(embed_rows_host_));
   for (auto& u : up_) {
-    u.host = static_cast<uint8_t*>(hp(up_bytes_));
+    u.host = static_cast<uint8_t*>(hpc(up_bytes_));
+    u.dev = static_cast<uint8_t*>(hd(u.host));
     HIP_CHECK(hipEventCreateWithFlags(&u.ev, hipEventDisableTiming));
   }
   HIP_CHECK(hipEventCreateWithFlags(&ev_router_, hipEventDisableTiming));
@@ -316,18 +349,20 @@ void Engine::hc(const HcW& w, int M, float* inj) {
 void Engine::gdn(int L, int M) {
   const LayerW& w = L_[L];
   const int gi = gdn_index(L);
+  // verify forward: the input rows are kept per layer (accept() replays them) and the states go out of place
+  float* P = vmode_ ? Pv_ + size_t(gi) * kMaxVerify * kLdGdn : P_;
+  const size_t co = size_t(gi) * kGdnQkv * 3, so = size_t(gi) * kGdnVH * kGdnDK * kGdnDV;
   k::Gemv g;
   g.K = kHidden;
   g.X = mixed_;
   g.ldx = kHidden;
-  g.add(w.qkv, P_, kGdnQkv, kLdGdn);
-  g.add(w.z, P_ + kGdnQkv, kGdnZ, kLdGdn);
-  g.add(w.b, P_ + kGdnQkv + kGdnZ, kGdnVH, kLdGdn);
-  g.add(w.a, P_ + kGdnQkv + kGdnZ + kGdnVH, kGdnVH, kLdGdn);
+  g.add(w.qkv, P, kGdnQkv, kLdGdn);
+  g.add(w.z, P + kGdnQkv, kGdnZ, kLdGdn);
+  g.add(w.b, P + kGdnQkv + kGdnZ, kGdnVH, kLdGdn);
+  g.add(w.a, P + kGdnQkv + kGdnZ + kGdnVH, kGdnVH, kLdGdn);
   k::gemv(g, M, s_);
-  k::gdn_conv(P_, kLdGdn, conv_ + size_t(gi) * kGdnQkv * 3, w.conv, C_, M, s_);
-  k::gdn_recurrent(C_, P_, kLdGdn, S_ + size_t(gi) * kGdnVH * kGdnDK * kGdnDV, w.A_log, w.dt_bias, w.gnorm, Y_, M,
-                   s_);
+  k::gdn_conv(P, kLdGdn, conv_ + co, w.conv, C_, M, s_, vmode_ ? conv_alt_ + co : nullptr);
+  k::gdn_recurrent(C_, P, kLdGdn, S_ + so, w.A_log, w.dt_bias, w.gnorm, Y_, M, s_, vmode_ ? S_alt_ + so : nullptr);
   k::Gemv o;
   o.K = kGdnZ;
   o.X = Y_;
@@ -343,9 +378,13 @@ void Engine::qsa_attend_host(int qi, int p0, int r0, int rn, bool need_sel) {
   if (need_sel) {
     k::idx_scores(iq_ + size_t(r0) * kIdxH * kIdxD, kv_->bk(qi), kv_->nb_commit(), fr, p0 + r0, rn, scores_,
                   ld_scores_, s_);
-    k::idx_select(scores_, ld_scores_, p0 + r0, rn, sel_ + size_t(r0) * kIdxTopBlocks, s_);
-    HIP_CHECK(hipMemcpyAsync(sel_host_ + size_t(r0) * kIdxTopBlocks, sel_ + size_t(r0) * kIdxTopBlocks,
-                             size_t(rn) * kIdxTopBlocks * 4, hipMemcpyDeviceToHost, s_));
+    if (cfg_.host_direct) {
+      k::idx_select(scores_, ld_scores_, p0 + r0, rn, sel_hd_ + size_t(r0) * kIdxTopBlocks, s_);
+    } else {
+      k::idx_select(scores_, ld_scores_, p0 + r0, rn, sel_ + size_t(r0) * kIdxTopBlocks, s_);
+      HIP_CHECK(hipMemcpyAsync(sel_host_ + size_t(r0) * kIdxTopBlocks, sel_ + size_t(r0) * kIdxTopBlocks,
+                               size_t(rn) * kIdxTopBlocks * 4, hipMemcpyDeviceToHost, s_));
+    }
     const double t0 = now_s();
     HIP_CHECK(hipStreamSynchronize(s_));
     st_.qsa_wait_s += now_s() - t0;
@@ -395,13 +434,21 @@ void Engine::qsa_attend_host(int qi, int p0, int r0, int rn, bool need_sel) {
       rows[i] = k::AttnRow{nsel, tu, tc, 0};
       max_keys = std::max(max_keys, nsel * kIdxBlk + tc);
     }
-    upload_end(rows, arows_, size_t(n) * sizeof(k::AttnRow));
-    upload_end(lists, lists_, size_t(n) * kIdxTopBlocks * 4);
-    HIP_CHECK(hipEventRecord(up_[up_i_].ev, s_));
+    const k::AttnRow* rows_dev = arows_;
+    const int* lists_dev = lists_;
+    if (cfg_.host_direct) {  // the kernel reads the pinned rows/lists; the fence follows the kernel
+      rows_dev = reinterpret_cast<const k::AttnRow*>(up_[up_i_].dev);
+      lists_dev = reinterpret_cast<const int*>(up_[up_i_].dev + size_t(attn_rows_) * sizeof(k::AttnRow));
+    } else {
+      upload_end(rows, arows_, size_t(n) * sizeof(k::AttnRow));
+      upload_end(lists, lists_, size_t(n) * kIdxTopBlocks * 4);
+      HIP_CHECK(hipEventRecord(up_[up_i_].ev, s_));
+    }
+    k::qsa_attention(q_ + size_t(s) * kQH * kHd, gate_ + size_t(s) * kQH * kHd, kv_->staging(), rows_dev, lists_dev,
+                     kIdxTopBlocks, n, max_keys, asc_, attn_ + size_t(s) * kQH * kHd, s_);
+    if (cfg_.host_direct) HIP_CHECK(hipEventRecord(up_[up_i_].ev, s_));
     up_[up_i_].used = true;
     up_i_ ^= 1;
-    k::qsa_attention(q_ + size_t(s) * kQH * kHd, gate_ + size_t(s) * kQH * kHd, kv_->staging(), arows_, lists_,
-                     kIdxTopBlocks, n, max_keys, asc_, attn_ + size_t(s) * kQH * kHd, s_);
     s += n;
   }
 }
@@ -449,13 +496,14 @@ void Engine::qsa(int L, int p0, int M) {
   k::gemv(o, M, s_);
 }
 
-void Engine::moe_launch(const k::MoeItem* items_dev, const k::MoeItem* items_host, int n, int M) {
+void Engine::moe_launch(const k::MoeItem* items_dev, const k::MoeItem* items_host, int n, int M,
+                        const int* members_dev) {
   (void)M;
   if (n <= 0) return;
   int maxc = 0;
   for (int i = 0; i < n; ++i) maxc = std::max(maxc, items_host[i].count);
-  k::moe_gateup(items_dev, n, members_, maxc, mixed_, kHidden, H_, s_);
-  k::moe_down(items_dev, n, members_, maxc, H_, Ye_, s_);
+  k::moe_gateup(items_dev, n, members_dev, maxc, mixed_, kHidden, H_, s_);
+  k::moe_down(items_dev, n, members_dev, maxc, H_, Ye_, s_);
 }
 
 // MoE of layer L. Router (+ predicted router of L+1) -> one host sync for the ids while the GPU runs the
@@ -477,11 +525,16 @@ void Engine::moe(int L, int p0, int M) {
   g.add(w.sh_gw, Rt_ + kExperts + 2 * kSharedInter, 1, kLdRt);
   if (pred) g.add(L_[L + 1].router, Rp_, kExperts, kExperts);
   k::gemv(g, M, s_);
-  k::router_topk(Rt_, kLdRt, M, ids_, wd_, sid_, swd_, s_);
-  if (pred) k::router_topk(Rp_, kExperts, M, pids_, pw_, psid_, pswd_, s_);
-  HIP_CHECK(hipMemcpyAsync(sid_host_, sid_, size_t(M) * kTopK * 4, hipMemcpyDeviceToHost, s_));
-  if (rec_) HIP_CHECK(hipMemcpyAsync(ids_host_, ids_, size_t(M) * kTopK * 4, hipMemcpyDeviceToHost, s_));
-  if (pred) HIP_CHECK(hipMemcpyAsync(psid_host_, psid_, size_t(M) * kTopK * 4, hipMemcpyDeviceToHost, s_));
+  if (cfg_.host_direct) {  // ids written straight into pinned host memory (read after ev_router_)
+    k::router_topk(Rt_, kLdRt, M, rec_ ? ids_hd_ : ids_, wd_, sid_hd_, swd_, s_);
+    if (pred) k::router_topk(Rp_, kExperts, M, pids_, pw_, psid_hd_, pswd_, s_);
+  } else {
+    k::router_topk(Rt_, kLdRt, M, ids_, wd_, sid_, swd_, s_);
+    if (pred) k::router_topk(Rp_, kExperts, M, pids_, pw_, psid_, pswd_, s_);
+    HIP_CHECK(hipMemcpyAsync(sid_host_, sid_, size_t(M) * kTopK * 4, hipMemcpyDeviceToHost, s_));
+    if (rec_) HIP_CHECK(hipMemcpyAsync(ids_host_, ids_, size_t(M) * kTopK * 4, hipMemcpyDeviceToHost, s_));
+    if (pred) HIP_CHECK(hipMemcpyAsync(psid_host_, psid_, size_t(M) * kTopK * 4, hipMemcpyDeviceToHost, s_));
+  }
   HIP_CHECK(hipEventRecord(ev_router_, s_));
   const uint64_t done_epoch = cache_->last_ended_epoch();  // every batch ended so far precedes ev_router_
   mark(T_ROUTER);
@@ -550,23 +603,32 @@ void Engine::moe(int L, int p0, int M) {
     std::stable_sort(pend.begin(), pend.end(), [](const Pend& x, const Pend& y) { return x.seq < y.seq; });
     for (size_t i = 0; i < pend.size(); ++i) items[nready + int(i)] = pend[i].it;
     const int n = nready + int(pend.size());
-    upload_end(items, items_, size_t(n) * sizeof(k::MoeItem));
-    upload_end(members, members_, size_t(M) * kTopK * 4);
-    HIP_CHECK(hipEventRecord(up_[up_i_].ev, s_));
-    up_[up_i_].used = true;
-    up_i_ ^= 1;
+    const k::MoeItem* items_dev = items_;
+    const int* members_dev = members_;
+    const int ub_i = up_i_;
+    if (cfg_.host_direct) {  // the expert kernels read the pinned items/members; the fence follows them
+      items_dev = reinterpret_cast<const k::MoeItem*>(up_[ub_i].dev);
+      members_dev = reinterpret_cast<const int*>(up_[ub_i].dev + size_t(kExperts) * sizeof(k::MoeItem));
+    } else {
+      upload_end(items, items_, size_t(n) * sizeof(k::MoeItem));
+      upload_end(members, members_, size_t(M) * kTopK * 4);
+      HIP_CHECK(hipEventRecord(up_[ub_i].ev, s_));
+    }
     mark(T_MOE_SYNC);
     if (nready) {
-      moe_launch(items_, items, nready, M);
+      moe_launch(items_dev, items, nready, M, members_dev);
       mark(T_EXP_HIT);
     }
     for (int g0 = nready; g0 < n; g0 += cfg_.miss_group) {
       const int g1 = std::min(n, g0 + cfg_.miss_group);
       cache_->wait_copy(pend[size_t(g1 - 1 - nready)].seq, s_);  // copies complete in order
       mark(T_DMA_WAIT);
-      moe_launch(items_ + g0, items + g0, g1 - g0, M);
+      moe_launch(items_dev + g0, items + g0, g1 - g0, M, members_dev);
       mark(T_EXP_MISS);
     }
+    if (cfg_.host_direct) HIP_CHECK(hipEventRecord(up_[ub_i].ev, s_));
+    up_[ub_i].used = true;
+    up_i_ ^= 1;
     cache_->batch_end();
   }
   if (pred) {  // next-layer prefetch: predicted experts of L+1 (union over the rows), ascending id
@@ -602,9 +664,13 @@ void Engine::ple(int p0, int M) {
       st_.ple_wait_phase_s[M > 8 ? 1 : 0] += now_s() - t0;
     }
   }
-  HIP_CHECK(hipMemcpyAsync(ple_raw_dev_, ple_raw_host_, size_t(M) * kPleHeads * kPleRowBytes, hipMemcpyHostToDevice,
-                           s_));
-  k::ple_decode(ple_raw_dev_, ple_scale_, emb_, M, s_);
+  if (cfg_.host_direct) {
+    k::ple_decode(ple_raw_hd_, ple_scale_, emb_, M, s_);
+  } else {
+    HIP_CHECK(hipMemcpyAsync(ple_raw_dev_, ple_raw_host_, size_t(M) * kPleHeads * kPleRowBytes,
+                             hipMemcpyHostToDevice, s_));
+    k::ple_decode(ple_raw_dev_, ple_scale_, emb_, M, s_);
+  }
   k::Gemv g;
   g.K = kHidden;
   g.X = emb_;
@@ -616,7 +682,7 @@ void Engine::ple(int p0, int M) {
   k::add_norm(x_, kWidth, nullptr, 0, nullptr, 0, plew_.norm_query, pq_, kWidth, kHc, true, M, s_);
   k::ple_gate(pkey_, pq_, pval_, gv_, M, s_);
   k::add_norm(gv_, kWidth, nullptr, 0, nullptr, 0, plew_.norm_conv, gvn_, kWidth, kHc, true, M, s_);
-  k::ple_conv_add(gvn_, ple_state_, plew_.conv, gv_, x_, M, s_);
+  k::ple_conv_add(gvn_, ple_state_, plew_.conv, gv_, x_, M, s_, vmode_ ? ple_alt_ : nullptr);
 }
 
 // ============================================================ forward
@@ -627,6 +693,12 @@ const float* Engine::forward(const int* toks, int M, int nlogits, float* resid) 
   for (int m = 0; m < M; ++m)
     if (toks[m] < 0 || toks[m] >= kVocab) fail("token id out of range");
   const int p0 = kv_->n_total();
+  if (verify_on_ && !cfg_.spec) fail("forward: verify mode needs EngineConfig::spec");
+  if (vlast_) fail("forward: the previous verify forward was not accepted (Engine::accept)");
+  if (taps_on_ && !cfg_.spec && M > kMaxLogitRows) fail("forward: taps of more than 8 rows need EngineConfig::spec");
+  vmode_ = verify_on_ && M <= kMaxVerify;
+  vp0_ = p0;
+  vM_ = M;
   kv_->append(M);
   hist_.insert(hist_.end(), toks, toks + M);
   ++st_.forwards;
@@ -661,8 +733,12 @@ const float* Engine::forward(const int* toks, int M, int nlogits, float* resid) 
   for (int i = 0; i < kNumQsa; ++i) dev_sel_pending_[i] = false;
   for (int m = 0; m < M; ++m)
     std::memcpy(embed_rows_host_ + size_t(m) * kHidden, embed_host_ + size_t(toks[m]) * kHidden, kHidden * 2);
-  HIP_CHECK(hipMemcpyAsync(embed_rows_dev_, embed_rows_host_, size_t(M) * kHidden * 2, hipMemcpyHostToDevice, s_));
-  k::embed_rows(embed_rows_dev_, x_, M, s_);
+  if (cfg_.host_direct) {
+    k::embed_rows(embed_rows_hd_, x_, M, s_);
+  } else {
+    HIP_CHECK(hipMemcpyAsync(embed_rows_dev_, embed_rows_host_, size_t(M) * kHidden * 2, hipMemcpyHostToDevice, s_));
+    k::embed_rows(embed_rows_dev_, x_, M, s_);
+  }
   mark(T_EMBED);
   // pending residual update: x += out * inj (fused into the next grouped norm)
   const float* pend_inj = nullptr;
@@ -670,11 +746,9 @@ const float* Engine::forward(const int* toks, int M, int nlogits, float* resid) 
     if (resid)
       HIP_CHECK(hipMemcpy2DAsync(resid_host_ + size_t(L) * kWidth, size_t(kLayers) * kWidth * 4, x_, kWidth * 4,
                                  kWidth * 4, M, hipMemcpyDeviceToHost, s_));
-    if (taps_on_ && M <= kMaxLogitRows)
+    if (taps_on_)
       for (int t = 0; t < kNumTaps; ++t)
-        if (kTapLayers[t] == L)
-          HIP_CHECK(hipMemcpy2DAsync(taps_dev_ + size_t(t) * kWidth, size_t(kNumTaps) * kWidth * 4, x_, kWidth * 4,
-                                     kWidth * 4, M, hipMemcpyDeviceToDevice, s_));
+        if (kTapLayers[t] == L) k::tap_mean(x_, kWidth, taps_dev_ + size_t(t) * kHidden, kTapWidth, M, s_);
   };
   for (int L = 0; L < kLayers; ++L) {
     if (L == kPleLayer) {
@@ -747,11 +821,38 @@ const float* Engine::forward(const int* toks, int M, int nlogits, float* resid) 
                                    dec_sel_host_ + size_t(qi + 1) * kIdxTopBlocks);
   }
   if (resid) std::memcpy(resid, resid_host_, size_t(M) * kLayers * kWidth * 4);
+  vlast_ = vmode_;
+  vmode_ = false;
   return logits_host_;
 }
 
 void Engine::copy_taps(float* host, int M) const {
-  HIP_CHECK(hipMemcpy(host, taps_dev_, size_t(M) * kNumTaps * kWidth * 4, hipMemcpyDeviceToHost));
+  HIP_CHECK(hipMemcpy(host, taps_dev_, size_t(M) * kTapWidth * 4, hipMemcpyDeviceToHost));
+}
+
+void Engine::accept(int a) {
+  if (!vlast_) fail("accept: the last forward was not a verify forward");
+  const int M = vM_, p0 = vp0_;
+  if (a < 1 || a > M) fail("accept: rows to keep outside [1, M]");
+  if (a < M) {
+    // replay the first a rows from the pre-verify states (same kernels, M = a): the states after row a-1
+    for (int L = 0; L < kLayers; ++L) {
+      if (is_qsa(L)) continue;
+      const LayerW& w = L_[L];
+      const int gi = gdn_index(L);
+      const float* P = Pv_ + size_t(gi) * kMaxVerify * kLdGdn;
+      const size_t co = size_t(gi) * kGdnQkv * 3, so = size_t(gi) * kGdnVH * kGdnDK * kGdnDV;
+      k::gdn_conv(P, kLdGdn, conv_ + co, w.conv, C_, a, s_, conv_alt_ + co);
+      k::gdn_recurrent(C_, P, kLdGdn, S_ + so, w.A_log, w.dt_bias, w.gnorm, Y_, a, s_, S_alt_ + so);
+    }
+    k::ple_state_roll(ple_state_, gvn_, ple_alt_, a, s_);
+  }
+  std::swap(S_, S_alt_);
+  std::swap(conv_, conv_alt_);
+  std::swap(ple_state_, ple_alt_);
+  vlast_ = false;
+  rollback_to(p0 + a);
+  commit(p0 + a);
 }
 
 void Engine::rollback_to(int len) {

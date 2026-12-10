@@ -14,6 +14,7 @@
 //   * GDN states FP32, conv states, PLE conv state: snapshot()/restore() for exact rollback;
 //   * Phase-4 hooks: verify rows M <= 8, residual taps after layers 19/23/27/31/35, VRAM reserve.
 #pragma once
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -73,6 +74,17 @@ struct EngineConfig {
   int64_t score_floats = 8 << 20; // indexer score scratch (floats)
   bool host_staging_only = false; // test switch: never use the device single-row gather
   KvConfig kv;
+  // Phase 4 (speculation): allocate the verify ping-pong state buffers (GDN / conv / PLE), the per-layer GDN
+  // inputs of a verify forward and DFlash2 taps for up to max_rows rows. before_cache (optional) runs after
+  // the dense weights and the KV store are in VRAM and before the expert slot cache is sized from what is
+  // left: drafters allocate their VRAM there.
+  bool spec = false;
+  std::function<void(class Engine&)> before_cache;
+  // Phase 4 (secondary): small per-forward host<->device transfers (router ids, MoE work items/members, attention
+  // rows/lists, block selections, embedding rows, PLE rows) are read/written by the kernels directly in pinned
+  // host memory instead of ~120 hipMemcpyAsync calls per decode forward (ROCm 7.1 host-heap leak, lock §9.7).
+  // Same bytes, same kernels: numerics unchanged. false = the Phase-3 hipMemcpyAsync path.
+  bool host_direct = true;
 };
 
 // GPU time categories of the timing breakdown (--timing)
@@ -111,6 +123,8 @@ struct PosDecisions {
 
 constexpr int kNumTaps = 5;
 constexpr int kTapLayers[kNumTaps] = {19, 23, 27, 31, 35};
+constexpr int kTapWidth = kNumTaps * kHidden;  // 10240: DFlash2 fc input
+constexpr int kMaxVerify = 8;                  // rows of a verify forward
 
 class Engine {
  public:
@@ -140,11 +154,31 @@ class Engine {
   void snapshot(Snapshot& s);
   void restore(const Snapshot& s);
 
-  // Phase-4 residual taps: when enabled, every forward with M <= 8 stores the residual stream (8192 FP32)
-  // after layers 19/23/27/31/35 of each row: device buffer [M][5][8192] (valid until the next forward).
+  // Phase-4 DFlash2 taps (docs/phase4_report.md): when enabled, every forward stores for each row the MEAN of
+  // the 4 residual streams after layers 19/23/27/31/35 (the completed layer output, 0-indexed layers):
+  // device buffer [M][5][2048] = [M][10240] FP32, valid until the next forward. M <= 8, or any M (prefill
+  // chunks) when EngineConfig::spec is set.
   void set_taps(bool on) { taps_on_ = on; }
   const float* taps_device() const { return taps_dev_; }
-  void copy_taps(float* host, int M) const;  // [M][5][8192]
+  void copy_taps(float* host, int M) const;  // [M][5][2048]
+
+  // Phase-4 exact speculation. With set_verify(true), a forward of M <= 8 rows is a verify forward: the GDN
+  // FP32 states, GDN conv states and the PLE conv state are written to alternate buffers (the pre-verify state
+  // stays intact) and each GDN layer's input rows are kept. accept(a) (1 <= a <= M) then keeps rows [0, a):
+  // if a < M the three states are recomputed from the pre-verify state over the first a rows with the same
+  // kernels (M = a; multi-row == single-row, kernel_tests), KV/indexer/token history are rolled back to
+  // p0 + a and committed. Afterwards the engine state is bit-identical to having decoded the a tokens one at
+  // a time (scripts/run_spec_gate.sh). Requires EngineConfig::spec.
+  void set_verify(bool on) { verify_on_ = on; }
+  void accept(int a);
+  // the final residual stream (before the HC mixer) of every row of the last forward: device [M][8192]
+  const float* final_resid_device() const { return x_; }
+  hipStream_t stream() const { return s_; }
+  DeviceArena& device_arena() { return arena_; }
+  const ShardSet& shards() const { return *st_files_; }
+  const bf16* lm_head_device() const { return lm_head_; }
+  const uint16_t* embed_host() const { return embed_host_; }
+  int max_rows() const { return R_; }
 
   void dump_state(const std::string& path);  // all state, binary (for bitwise comparisons)
   void record_decisions(bool on) { rec_ = on; }
@@ -184,6 +218,10 @@ class Engine {
 
   std::vector<int> hist_;
   float *S_ = nullptr, *conv_ = nullptr, *ple_state_ = nullptr;
+  // Phase-4 verify: alternate state buffers (swapped on accept) and the GDN input rows [30][8][12352]
+  float *S_alt_ = nullptr, *conv_alt_ = nullptr, *ple_alt_ = nullptr, *Pv_ = nullptr;
+  bool verify_on_ = false, vmode_ = false, vlast_ = false;
+  int vp0_ = 0, vM_ = 0;
 
   // activations [max_rows][...]
   int R_ = 0;
@@ -209,10 +247,15 @@ class Engine {
       *psid_host_ = nullptr;
   uint8_t* ple_raw_host_ = nullptr;
   uint16_t* embed_rows_host_ = nullptr;
+  // device views of the pinned host buffers (host_direct)
+  int *sid_hd_ = nullptr, *ids_hd_ = nullptr, *psid_hd_ = nullptr, *sel_hd_ = nullptr;
+  uint8_t* ple_raw_hd_ = nullptr;
+  bf16* embed_rows_hd_ = nullptr;
   std::vector<int64_t> ple_ids_;
   // double-buffered upload areas (rows/lists for attention, items/members for MoE), fenced by events
   struct Upload {
     uint8_t* host = nullptr;
+    uint8_t* dev = nullptr;  // device view of host (host_direct)
     hipEvent_t ev = nullptr;
     bool used = false;
   };
@@ -243,7 +286,7 @@ class Engine {
   void qsa(int L, int p0, int M);
   void qsa_attend_host(int qi, int p0, int r0, int rn, bool need_sel);
   void moe(int L, int p0, int M);
-  void moe_launch(const k::MoeItem* items_dev, const k::MoeItem* items_host, int n, int M);
+  void moe_launch(const k::MoeItem* items_dev, const k::MoeItem* items_host, int n, int M, const int* members_dev);
   void ple(int p0, int M);
 };
 
