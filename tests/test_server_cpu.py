@@ -108,3 +108,78 @@ def test_images_refused_without_vision():
     except qs.BadRequest:
         return
     raise AssertionError("image accepted without --vision")
+
+
+# ---- control panel settings (no engine)
+def _bad(d, cur=None):
+    try:
+        qs.validate_settings(d, cur or {})
+    except qs.BadRequest:
+        return True
+    return False
+
+
+def test_settings_validation():
+    ok = qs.validate_settings({"max_ctx": 65536, "spec": "mtp+pld", "vision": True, "prefix_bank": False,
+                               "prefix_bank_path": "prefix_bank/live", "default_effort": "medium",
+                               "default_max_tokens": "16384", "safe_max_temp": 85, "vision_threads": 4,
+                               "ignore_unsupported_penalties": False, "default_top_k": 20}, {})
+    assert ok["default_effort"] == "high" and ok["default_max_tokens"] == 16384 and ok["safe_max_temp"] == 85.0
+    for d in ({"max_ctx": 1048577}, {"max_ctx": 2 * 1048576}, {"spec": "eagle"}, {"vision": "yes"},
+              {"prefix_bank_path": "/etc"}, {"prefix_bank_path": "../outside"}, {"prefix_bank_path": "."},
+              {"default_effort": "max"}, {"default_max_tokens": 0}, {"default_max_tokens": 1.5},
+              {"safe_max_temp": 99}, {"default_top_p": 0}, {"nope": 1}, {"vision_threads": True}):
+        assert _bad(d), d
+    # the path the server already runs with stays accepted (a CLI path outside the project)
+    assert not _bad({"prefix_bank_path": "/mnt/bank"}, {"prefix_bank_path": "/mnt/bank"})
+
+
+def test_ui_config_precedence(tmp_path):
+    cfg = tmp_path / "ui.json"
+    cfg.write_text(json.dumps({"settings": {"max_ctx": 65536, "spec": "pld", "vision": False, "prefix_bank": True,
+                                            "default_effort": "low", "default_max_tokens": 999999999}}))
+    a = qs.parse_args(["--ui-config", str(cfg), "--spec", "off"])
+    assert a.max_ctx == 65536 and a.vision is False and a.prefix_bank_on and a.default_effort == "low"
+    assert a.spec == "off" and a.explicit == {"spec"}  # the command line wins
+    assert a.default_max_tokens == 8192  # an invalid saved value is skipped
+    qs.save_ui_config(str(cfg), a)
+    assert json.loads(cfg.read_text())["settings"]["spec"] == "off"
+    b = qs.parse_args(["--ui-config", ""])
+    assert (b.max_ctx, b.spec, b.vision, b.prefix_bank_on) == (262144, "mtp+pld", True, False)
+    cmd = qs.build_engine_cmd(b)
+    assert "--host-extra-mib" in cmd and cmd[cmd.index("--host-extra-mib") + 1] == str(int(qs.SIDECAR_PEAK_GIB * 1024))
+
+
+def test_default_effort():
+    body = {"messages": [{"role": "user", "content": "hi"}]}
+    for e in ("off", "low", "high", "xhigh"):
+        pr, _ = qs.build_prompt(TOK, body, qs.ReasoningMemo(), False, e)
+        ex, _ = qs.build_prompt(TOK, dict(body, reasoning_effort=e), qs.ReasoningMemo(), False)
+        assert pr.ids == ex.ids and pr.thinking == (e != "off"), e
+    # the client's own effort wins over the default; "high" is the template default (same tokens as none)
+    pr, _ = qs.build_prompt(TOK, dict(body, reasoning_effort="low"), qs.ReasoningMemo(), False, "xhigh")
+    assert pr.effort == "low"
+    assert qs.build_prompt(TOK, body, qs.ReasoningMemo(), False, "high")[0].ids == \
+        qs.build_prompt(TOK, body, qs.ReasoningMemo(), False)[0].ids
+
+
+def test_openwebui_image_payload():
+    import base64
+    png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==")
+    url = "data:image/png;base64," + base64.b64encode(png).decode()
+    msgs = [{"role": "user", "content": [{"type": "text", "text": "What is this?"},
+                                         {"type": "image_url", "image_url": {"url": url}}]}]
+    out, images = qs.normalize_messages(msgs, qs.ReasoningMemo(), True)
+    assert images == [url] and qs.decode_image_url(images[0]) == png
+    pr, _ = qs.build_prompt(TOK, {"messages": msgs}, qs.ReasoningMemo(), True)
+    assert pr.ids.count(qs.T_IMAGE_PAD) == 1
+    assert _raises(lambda: qs.decode_image_url("data:image/png;base64,@@@"))
+    assert _raises(lambda: qs.decode_image_url("https://example.com/x.png"))
+
+
+def _raises(f):
+    try:
+        f()
+    except qs.BadRequest:
+        return True
+    return False

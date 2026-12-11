@@ -5,8 +5,10 @@ every KV unit, indexer keys, frontier, history), byte for byte.
 
     python3 scripts/serve_gate.py [--bin build/quasar] [--dir logs/p6/serve_gate] [--gen 64]
 
-Order (never two engines at once): serve session 1 (--spec dflash2), serve session 2 (--spec mtp --prefix-bank),
-then one CLI run per case (--spec off, fresh process, the same prompt + sampler), then the comparison.
+Order (never two engines at once): serve session 1 (--spec dflash2), the CPU vision sidecar (one image prompt; no
+engine running), serve session 2 (--spec mtp --prefix-bank; ends with an image request and the text request after
+it, which must restore from the bank), then one CLI run per case (--spec off, fresh process, the same prompt +
+sampler, --mm for the image case), then the comparison.
 Summary: DIR/summary.log
 """
 from __future__ import annotations
@@ -60,11 +62,13 @@ class Serve:
         self.p.stdin.flush()
 
     def gen(self, rid: int, ids: list[int], *, max_tokens: int, temp=0.0, seed=0, top_k=20, top_p=0.95, spec="default",
-            snap=(), reuse=True, stop=(), cancel_after=None) -> dict:
+            snap=(), reuse=True, stop=(), cancel_after=None, mm=None) -> dict:
         f = [f"GEN {rid}", f"max={max_tokens}", f"temp={temp}", f"top_p={top_p}", f"top_k={top_k}", f"seed={seed}",
              f"spec={spec}", "stop=" + ",".join(map(str, stop)), "reuse=" + ("1" if reuse else "0")]
         if snap:
             f.append("snap=" + ",".join(map(str, snap)))
+        if mm:
+            f.append(f"mm={mm}")
         f.append("ids=" + ",".join(map(str, ids)))
         t0 = time.time()
         self.send(" ".join(f))
@@ -150,9 +154,9 @@ def main() -> int:
         summ.write(s + "\n")
         summ.flush()
 
-    def record(name, ids, res, state, temp=0.0, seed=0, note=""):
+    def record(name, ids, res, state, temp=0.0, seed=0, note="", mm=None):
         cases.append(dict(name=name, ids=ids, temp=temp, seed=seed, tokens=res["tokens"], state=state, pre=res["pre"],
-                          end=res["end"], note=note))
+                          end=res["end"], note=note, mm=mm))
         p = res["pre"]
         log(f"[serve] {name}: src={p['src']} start={p['start']} prompt={p['prompt']} prefilled={p['prefilled']} "
             f"spec={res['end'].get('spec')} reason={res['end']['reason']} gen={len(res['tokens'])} "
@@ -214,6 +218,24 @@ def main() -> int:
     log(f"[serve1] {st1}")
     s.quit()
 
+    # ------------------------------------------------------------------ vision prompt (CPU sidecar, no engine running)
+    import base64
+    import types
+
+    import qwen4_tok
+    import quasar_server as qsrv
+
+    vdir = D / "vision"
+    vdir.mkdir()
+    url = "data:image/png;base64," + base64.b64encode((ROOT / "logs/p5/vision/shapes.png").read_bytes()).decode()
+    vbody = {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}},
+                                                       {"type": "text", "text": "Describe this image in one sentence."}]}],
+             "reasoning_effort": "off"}
+    vpr, _ = qsrv.build_prompt(qwen4_tok.get(), vbody, qsrv.ReasoningMemo(), True)
+    image_ids, mm = qsrv.run_sidecar(types.SimpleNamespace(vision_threads=8), vpr.ids, url, vdir)
+    log(f"[vision] image prompt {len(image_ids)} tokens -> {mm}")
+    ask = tok.encode("\n\nQuestion: name three topics of the text above.")
+
     # ------------------------------------------------------------------ session 2: --spec mtp + prefix bank
     bank = D / "bank"
     s = Serve([a.bin, "--spec", "mtp", "--prefix-bank", str(bank), "--prefix-min-tokens", "64", *common],
@@ -230,11 +252,20 @@ def main() -> int:
     p_b4 = p_b2 + b3["tokens"] + turn
     b4 = s.gen(nxt(), p_b4, max_tokens=G, spec="mtp")
     record("b4_live_after_bank", p_b4, b4, s.dump(D / "x.state"))
+    # an image request while mtp + the bank are active (the engine runs it pld, cold, no bank), then a text request:
+    # it must reset the image state and restore the banked long prefix (src=bank), with full mtp+pld
+    v1 = s.gen(nxt(), image_ids, max_tokens=G, spec="mtp+pld", mm=str(mm))
+    record("v1_image_pld_cold", image_ids, v1, s.dump(D / "x.state"), mm=str(mm))
+    v1ok = v1["pre"]["src"] == "cold" and v1["end"].get("spec") == "pld"
+    p_v2 = long_ids + ask
+    v2 = s.gen(nxt(), p_v2, max_tokens=G, spec="mtp+pld")
+    record("v2_text_after_image_bank", p_v2, v2, s.dump(D / "x.state"))
+    v2ok = v2["pre"]["src"] == "bank" and v2["pre"]["start"] == len(long_ids) and v2["end"].get("spec") == "mtp+pld"
     s.quit()
     shutil.rmtree(bank, ignore_errors=True)
 
     # ------------------------------------------------------------------ CLI references (fresh process, spec off)
-    ok = r7ok and r9ok and r12ok
+    ok = r7ok and r9ok and r12ok and v1ok and v2ok
     for c in cases:
         n = c["name"]
         ids = D / f"{n}.ids"
@@ -244,6 +275,8 @@ def main() -> int:
                "--spec", "off", "--out-tokens", str(D / f"{n}.cli.tok"), "--dump-state", str(st)]
         if c["temp"] > 0:
             cmd += ["--temperature", str(c["temp"]), "--seed", str(c["seed"])]
+        if c.get("mm"):
+            cmd += ["--mm", c["mm"]]
         with open(D / f"{n}.cli.log", "w") as lf:
             rc = subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT, cwd=ROOT,
                                 env=dict(os.environ, SAFE_TIMEOUT="900")).returncode
@@ -257,7 +290,8 @@ def main() -> int:
             f"{'IDENTICAL' if same_s else 'DIFFERENT'} (serve src={c['pre']['src']} start={c['pre']['start']}, "
             f"spec={c['end'].get('spec')}, T={c['temp']})")
     log(f"[gate] cancel mid-generation {'PASS' if r7ok else 'FAIL'}; cancel before start {'PASS' if r9ok else 'FAIL'}; "
-        f"over-context refused {'PASS' if r12ok else 'FAIL'}")
+        f"over-context refused {'PASS' if r12ok else 'FAIL'}; image request pld + cold {'PASS' if v1ok else 'FAIL'}; "
+        f"text after image restored from the bank {'PASS' if v2ok else 'FAIL'}")
     log(f"SERVE GATE {'PASS' if ok else 'FAIL'}: {len(cases)} serve requests vs fresh CLI runs")
     return 0 if ok else 1
 

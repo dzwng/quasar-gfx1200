@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>quasar-gfx1200 · control</title>
+<style>
+  :root {
+    --bg: #0d1014; --panel: #151a21; --panel2: #1b2129; --line: #262e39; --text: #d8dee7; --dim: #8592a3;
+    --accent: #5aa9ff; --ok: #3ecf8e; --warn: #f2b84b; --bad: #ff6b6b; --busy: #f2b84b; --restart: #9b8cff;
+    --mono: ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI",
+         Roboto, Ubuntu, sans-serif; }
+  header { display: flex; align-items: center; gap: 14px; padding: 14px 22px; border-bottom: 1px solid var(--line);
+           background: #10141a; position: sticky; top: 0; z-index: 2; }
+  header h1 { font-size: 15px; font-weight: 600; margin: 0; letter-spacing: .2px; }
+  header h1 span { color: var(--dim); font-weight: 400; }
+  .pill { font: 600 12px var(--mono); padding: 3px 10px; border-radius: 999px; text-transform: uppercase;
+          border: 1px solid currentColor; }
+  .pill.idle { color: var(--ok); } .pill.busy { color: var(--busy); } .pill.restarting, .pill.loading { color: var(--restart); }
+  .pill.error, .pill.offline { color: var(--bad); }
+  header .meta { color: var(--dim); font: 12px var(--mono); margin-left: auto; text-align: right; }
+  main { padding: 18px 22px 40px; max-width: 1400px; margin: 0 auto; }
+  .grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  .card h2 { margin: 0 0 10px; font-size: 12px; font-weight: 600; color: var(--dim); text-transform: uppercase;
+             letter-spacing: .8px; }
+  .kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font-size: 13px; }
+  .kv dt { color: var(--dim); } .kv dd { margin: 0; text-align: right; font-family: var(--mono); }
+  .big { font: 600 22px var(--mono); } .unit { color: var(--dim); font-size: 12px; margin-left: 3px; }
+  .bar { height: 6px; background: var(--panel2); border-radius: 3px; overflow: hidden; margin: 6px 0 10px; }
+  .bar > i { display: block; height: 100%; background: var(--accent); width: 0; transition: width .4s; }
+  .stats3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 10px; }
+  .stats3 div { background: var(--panel2); border-radius: 8px; padding: 8px 10px; }
+  .stats3 label { display: block; color: var(--dim); font-size: 11px; text-transform: uppercase; letter-spacing: .5px; }
+  .ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); } .dimt { color: var(--dim); }
+  section.controls { margin-top: 16px; display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); }
+  .row { display: grid; grid-template-columns: 170px 1fr; align-items: center; gap: 10px; padding: 8px 0;
+         border-top: 1px solid var(--line); }
+  .row:first-of-type { border-top: 0; }
+  .row > label { color: var(--text); font-size: 13px; } .row > label small { display: block; color: var(--dim); font-size: 11px; }
+  .seg { display: inline-flex; flex-wrap: wrap; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .seg button { background: transparent; border: 0; border-right: 1px solid var(--line); color: var(--dim);
+                padding: 6px 12px; font: 12px var(--mono); cursor: pointer; }
+  .seg button:last-child { border-right: 0; }
+  .seg button.on { background: var(--accent); color: #06121f; font-weight: 600; }
+  input[type=text], input[type=number], select { background: var(--panel2); border: 1px solid var(--line); color: var(--text);
+         border-radius: 7px; padding: 6px 9px; font: 13px var(--mono); width: 100%; max-width: 320px; }
+  input:focus, select:focus { outline: 1px solid var(--accent); }
+  .inline { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .inline input[type=number] { width: 110px; }
+  .chip { background: var(--panel2); border: 1px solid var(--line); color: var(--dim); border-radius: 6px;
+          padding: 4px 8px; font: 12px var(--mono); cursor: pointer; }
+  .chip:hover { color: var(--text); }
+  .switch { position: relative; width: 40px; height: 22px; display: inline-block; }
+  .switch input { display: none; }
+  .switch span { position: absolute; inset: 0; background: var(--panel2); border: 1px solid var(--line);
+                 border-radius: 999px; cursor: pointer; transition: .2s; }
+  .switch span::after { content: ""; position: absolute; width: 16px; height: 16px; left: 2px; top: 2px; border-radius: 50%;
+                        background: var(--dim); transition: .2s; }
+  .switch input:checked + span { background: rgba(90,169,255,.25); border-color: var(--accent); }
+  .switch input:checked + span::after { left: 20px; background: var(--accent); }
+  .tag { font: 11px var(--mono); color: var(--restart); border: 1px solid currentColor; border-radius: 4px; padding: 0 5px;
+         margin-left: 6px; vertical-align: 1px; }
+  .tag.hot { color: var(--ok); }
+  .changed { box-shadow: inset 3px 0 0 var(--warn); padding-left: 8px; }
+  .actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 16px; align-items: center; }
+  .btn { border: 1px solid var(--line); background: var(--panel2); color: var(--text); border-radius: 8px;
+         padding: 9px 16px; font-weight: 600; font-size: 13px; cursor: pointer; }
+  .btn:hover { border-color: var(--accent); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #06121f; }
+  .btn.danger { color: var(--bad); }
+  .btn:disabled { opacity: .45; cursor: not-allowed; }
+  #msg { font: 12px var(--mono); color: var(--dim); }
+  .notice { margin-top: 14px; border-radius: 8px; padding: 10px 12px; font: 12px var(--mono); white-space: pre-wrap;
+            word-break: break-word; }
+  .notice.err { background: rgba(255,107,107,.08); border: 1px solid rgba(255,107,107,.4); color: #ffb3b3; }
+  .notice.info { background: rgba(155,140,255,.08); border: 1px solid rgba(155,140,255,.4); color: #cfc8ff; }
+  table.cfg { width: 100%; border-collapse: collapse; font: 12px var(--mono); }
+  table.cfg td { padding: 3px 0; border-top: 1px solid var(--line); }
+  table.cfg td:first-child { color: var(--dim); font-family: system-ui, sans-serif; }
+  table.cfg td:last-child { text-align: right; }
+  footer { color: var(--dim); font-size: 12px; margin-top: 22px; }
+  footer code { font-family: var(--mono); }
+</style>
+</head>
+<body>
+<header>
+  <h1>quasar-gfx1200 <span>· control panel</span></h1>
+  <span id="state" class="pill offline">offline</span>
+  <div class="meta" id="meta">–</div>
+</header>
+<main>
+  <div class="grid">
+    <div class="card">
+      <h2>GPU · RX 9060 XT</h2>
+      <div><span class="big" id="vram">–</span><span class="unit" id="vramtot"></span></div>
+      <div class="bar"><i id="vrambar"></i></div>
+      <dl class="kv">
+        <dt>edge</dt><dd id="t_edge">–</dd>
+        <dt>junction</dt><dd id="t_junc">–</dd>
+        <dt>memory</dt><dd id="t_mem">–</dd>
+        <dt>thermal gate</dt><dd id="t_gate">–</dd>
+      </dl>
+    </div>
+    <div class="card">
+      <h2>Host memory</h2>
+      <div><span class="big" id="memav">–</span><span class="unit" id="memtot"></span></div>
+      <div class="bar"><i id="membar"></i></div>
+      <dl class="kv">
+        <dt>engine RSS</dt><dd id="erss">–</dd>
+        <dt>server RSS</dt><dd id="srss">–</dd>
+        <dt>swap used</dt><dd id="swap">–</dd>
+        <dt>vision sidecar</dt><dd id="side">–</dd>
+      </dl>
+    </div>
+    <div class="card">
+      <h2>Last request</h2>
+      <div class="stats3">
+        <div><label>prefill</label><span class="big" id="l_pre">–</span><span class="unit">tok/s</span></div>
+        <div><label>decode</label><span class="big" id="l_dec">–</span><span class="unit">tok/s</span></div>
+        <div><label>emitted/step</label><span class="big" id="l_eps">–</span></div>
+      </div>
+      <dl class="kv">
+        <dt>spec · effort</dt><dd id="l_spec">–</dd>
+        <dt>prompt · cached (src)</dt><dd id="l_prompt">–</dd>
+        <dt>generated · finish</dt><dd id="l_gen">–</dd>
+        <dt>TTFT · total</dt><dd id="l_t">–</dd>
+      </dl>
+    </div>
+    <div class="card">
+      <h2>Engine · active config</h2>
+      <table class="cfg" id="active"></table>
+      <dl class="kv" style="margin-top:8px">
+        <dt>prefix bank disk</dt><dd id="bank">–</dd>
+        <dt>slots · VRAM · warm cap</dt><dd id="einfo">–</dd>
+      </dl>
+    </div>
+  </div>
+
+  <div id="errbox" class="notice err" hidden></div>
+  <div id="pendbox" class="notice info" hidden></div>
+
+  <section class="controls">
+    <div class="card">
+      <h2>Engine <span class="tag">restart</span></h2>
+      <div class="row"><label>max_ctx<small>context window</small></label>
+        <div class="seg" data-key="max_ctx" data-type="int">
+          <button data-v="65536">64K</button><button data-v="262144">256K</button><button data-v="1048576">1M</button>
+        </div></div>
+      <div class="row"><label>spec<small>all modes are token-identical</small></label>
+        <div class="seg" data-key="spec">
+          <button data-v="off">off</button><button data-v="pld">pld</button><button data-v="mtp+pld">mtp+pld</button>
+          <button data-v="dflash2+pld">dflash2+pld</button>
+        </div></div>
+      <div class="row"><label>vision<small>CPU sidecar; image requests run pld, cold, no bank</small></label>
+        <div class="inline"><label class="switch"><input type="checkbox" data-key="vision"><span></span></label></div></div>
+      <div class="row"><label>prefix bank<small>NVMe, byte-exact restore</small></label>
+        <div class="inline"><label class="switch"><input type="checkbox" data-key="prefix_bank"><span></span></label>
+          <input type="text" data-key="prefix_bank_path" placeholder="prefix_bank/live" style="max-width:240px"></div></div>
+    </div>
+    <div class="card">
+      <h2>Request defaults <span class="tag hot">live</span></h2>
+      <div class="row"><label>default_effort<small>when the client sends none</small></label>
+        <div class="seg" data-key="default_effort">
+          <button data-v="off">off</button><button data-v="low">low</button><button data-v="high">high</button>
+          <button data-v="xhigh">xhigh</button>
+        </div></div>
+      <div class="row"><label>default_max_tokens</label>
+        <div class="inline"><input type="number" min="1" step="1" data-key="default_max_tokens" data-type="int">
+          <button class="chip" data-preset="8192">8192</button><button class="chip" data-preset="16384">16384</button>
+          <button class="chip" data-preset="32768">32768</button></div></div>
+      <div class="row"><label>safe_max_temp<small>°C; new requests wait above it</small></label>
+        <div class="inline"><input type="number" min="40" max="90" step="1" data-key="safe_max_temp" data-type="float"></div></div>
+      <div class="row"><label>vision_threads</label>
+        <div class="inline"><input type="number" min="1" step="1" data-key="vision_threads" data-type="int"></div></div>
+      <div class="row"><label>ignore penalties<small>drop presence/frequency/repetition with a warning (off: HTTP 400)</small></label>
+        <div class="inline"><label class="switch"><input type="checkbox" data-key="ignore_unsupported_penalties"><span></span></label></div></div>
+      <div class="row"><label>sampling defaults<small>temperature · top_p · top_k (model card 1.0 · 0.95 · 20)</small></label>
+        <div class="inline">
+          <input type="number" step="0.05" min="0" max="2" data-key="default_temperature" data-type="float" style="width:80px">
+          <input type="number" step="0.01" min="0.01" max="1" data-key="default_top_p" data-type="float" style="width:80px">
+          <input type="number" step="1" min="0" data-key="default_top_k" data-type="int" style="width:80px"></div></div>
+    </div>
+  </section>
+
+  <div class="actions">
+    <button class="btn" id="b_apply">Apply</button>
+    <button class="btn primary" id="b_apply_restart">Apply &amp; Restart Engine</button>
+    <button class="btn" id="b_restart">Restart Engine</button>
+    <button class="btn danger" id="b_clear">Clear Prefix Bank</button>
+    <button class="btn" id="b_revert">Discard edits</button>
+    <span id="msg"></span>
+  </div>
+  <footer>Settings persist to <code id="cfgpath">–</code>; command-line flags override them at launch
+    (<span id="explicit">none</span>). Restart takes ~11 s and also clears the ROCm host-heap growth.
+    OpenAI endpoint: <code id="oai">/v1</code></footer>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const qs = new URLSearchParams(location.search + "&" + location.hash.slice(1));
+if (qs.get("token")) sessionStorage.setItem("quasar_token", qs.get("token"));
+const TOKEN = sessionStorage.getItem("quasar_token") || "";
+const RESTART_KEYS = ["max_ctx", "spec", "vision", "prefix_bank", "prefix_bank_path"];
+let S = null, form = {}, dirty = new Set();
+
+function fmt(v, d = 1) { return v === null || v === undefined || Number.isNaN(v) ? "–" : Number(v).toFixed(d); }
+function ctxName(n) { return n >= 1048576 ? (n / 1048576) + "M" : n >= 1024 ? (n / 1024) + "K" : String(n); }
+function tempClass(t, lim) { return t >= lim ? "bad" : t >= lim - 10 ? "warn" : "ok"; }
+function setText(id, txt, cls) { const e = $(id); e.textContent = txt; e.className = cls || ""; }
+
+async function api(path, body) {
+  const opt = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" },
+                                          body: JSON.stringify(body) };
+  if (TOKEN && opt.headers) opt.headers["X-Quasar-Token"] = TOKEN;
+  const r = await fetch(path, opt);
+  let j = {}; try { j = await r.json(); } catch (_) {}
+  if (!r.ok) throw new Error((j.error && j.error.message) || ("HTTP " + r.status));
+  return j;
+}
+
+// ---- form
+function fillForm(settings) {
+  form = Object.assign({}, settings); dirty.clear(); renderForm();
+}
+function renderForm() {
+  document.querySelectorAll(".seg[data-key]").forEach((seg) => {
+    const k = seg.dataset.key, v = String(form[k]);
+    let any = false;
+    seg.querySelectorAll("button").forEach((b) => { const on = b.dataset.v === v; b.classList.toggle("on", on); any = any || on; });
+    if (!any && form[k] !== undefined && !seg.querySelector("button[data-custom]")) {
+      const b = document.createElement("button"); b.dataset.v = v; b.dataset.custom = "1";
+      b.textContent = k === "max_ctx" ? ctxName(+v) : v; b.classList.add("on"); seg.appendChild(b);
+    }
+  });
+  document.querySelectorAll("input[data-key]").forEach((inp) => {
+    const k = inp.dataset.key;
+    if (inp.type === "checkbox") inp.checked = !!form[k];
+    else if (document.activeElement !== inp) inp.value = form[k] ?? "";
+  });
+  document.querySelectorAll("[data-key]").forEach((el) => {
+    const row = el.closest(".row"); if (row) row.classList.toggle("changed", dirty.has(el.dataset.key));
+  });
+  $("b_revert").disabled = dirty.size === 0;
+}
+function setField(k, v) {
+  form[k] = v;
+  if (S && JSON.stringify(S.settings[k]) === JSON.stringify(v)) dirty.delete(k); else dirty.add(k);
+  renderForm();
+}
+document.querySelectorAll(".seg[data-key]").forEach((seg) => seg.addEventListener("click", (ev) => {
+  const b = ev.target.closest("button"); if (!b) return;
+  setField(seg.dataset.key, seg.dataset.type === "int" ? parseInt(b.dataset.v, 10) : b.dataset.v);
+}));
+document.querySelectorAll("input[data-key]").forEach((inp) => inp.addEventListener(
+  inp.type === "checkbox" ? "change" : "input", () => {
+    const k = inp.dataset.key;
+    if (inp.type === "checkbox") return setField(k, inp.checked);
+    if (inp.dataset.type === "int") return setField(k, inp.value === "" ? "" : parseInt(inp.value, 10));
+    if (inp.dataset.type === "float") return setField(k, inp.value === "" ? "" : parseFloat(inp.value));
+    setField(k, inp.value);
+  }));
+document.querySelectorAll("[data-preset]").forEach((b) => b.addEventListener("click", () => {
+  setField("default_max_tokens", parseInt(b.dataset.preset, 10));
+}));
+
+function changes() { const o = {}; dirty.forEach((k) => { o[k] = form[k]; }); return o; }
+function msg(t, cls) { setText("msg", t, cls || ""); }
+
+async function apply(restart) {
+  const body = changes();
+  if (restart) body.restart = true;
+  if (!restart && dirty.size === 0) return msg("nothing to apply");
+  try {
+    const r = await api("/api/config", body);
+    fillForm(r.settings);
+    const parts = [];
+    if (r.hot_applied.length) parts.push("live: " + r.hot_applied.join(", "));
+    if (r.restarting) parts.push("engine restarting…");
+    else if (r.pending_restart.length) parts.push("saved; restart needed for " + r.pending_restart.join(", "));
+    if (r.restart_refused) parts.push("a restart is already in progress");
+    msg(parts.join(" · ") || "saved", "ok");
+    poll();
+  } catch (e) { msg(e.message, "bad"); }
+}
+$("b_apply").onclick = () => apply(false);
+$("b_apply_restart").onclick = () => apply(true);
+$("b_revert").onclick = () => { if (S) fillForm(S.settings); msg(""); };
+$("b_restart").onclick = async () => {
+  try { await api("/api/restart", {}); msg("engine restarting…", "ok"); poll(); } catch (e) { msg(e.message, "bad"); }
+};
+$("b_clear").onclick = async () => {
+  const p = S ? S.prefix_bank.path : "the prefix bank";
+  if (!confirm("Delete every stored prefix in " + p + "?" +
+               (S && S.prefix_bank.enabled ? "\nThe engine restarts to release the bank (~11 s)." : ""))) return;
+  try {
+    const r = await api("/api/prefix_bank/clear", {});
+    msg(r.restarting ? "clearing the bank during an engine restart…" : `cleared ${r.files} files (${r.gib} GiB)`, "ok");
+    poll();
+  } catch (e) { msg(e.message, "bad"); }
+};
+
+// ---- telemetry
+function render(s) {
+  const st = $("state"); st.textContent = s.state; st.className = "pill " + s.state;
+  const up = s.engine_uptime_s != null ? Math.round(s.engine_uptime_s) + " s" : "–";
+  $("meta").textContent = `served ${s.served} · queued ${s.queued} · restarts ${s.restarts} · engine up ${up}`;
+  const g = s.gpu || {};
+  if (g.vram_total_mib) {
+    $("vram").textContent = fmt(g.vram_used_mib / 1024, 2);
+    $("vramtot").textContent = ` / ${fmt(g.vram_total_mib / 1024, 2)} GiB VRAM`;
+    $("vrambar").style.width = (100 * g.vram_used_mib / g.vram_total_mib).toFixed(1) + "%";
+  }
+  const lim = s.settings.safe_max_temp;
+  for (const [id, k] of [["t_edge", "edge_c"], ["t_junc", "junction_c"], ["t_mem", "mem_c"]])
+    g[k] != null ? setText(id, fmt(g[k], 0) + " °C", tempClass(g[k], lim)) : setText(id, "–");
+  const temps = [g.edge_c, g.junction_c, g.mem_c].filter((x) => x != null), hot = temps.length ? Math.max(...temps) : null;
+  setText("t_gate", hot == null ? "–" : `hottest ${fmt(hot, 0)} °C / limit ${fmt(lim, 0)} °C` +
+          (hot >= lim ? " (new requests wait)" : ""), hot != null && hot >= lim ? "bad" : "");
+  const h = s.host || {};
+  $("memav").textContent = fmt(h.mem_available_gib, 2);
+  $("memtot").textContent = ` GiB available / ${fmt(h.mem_total_gib, 1)}`;
+  $("membar").style.width = h.mem_total_gib ? (100 * (1 - h.mem_available_gib / h.mem_total_gib)).toFixed(1) + "%" : "0";
+  $("membar").style.background = h.mem_available_gib < s.vision.sidecar_need_gib ? "var(--warn)" : "var(--accent)";
+  setText("erss", h.engine_rss_gib != null ? fmt(h.engine_rss_gib, 2) + " GiB" : "–");
+  setText("srss", fmt(h.server_rss_mib, 0) + " MiB");
+  setText("swap", fmt(h.swap_used_gib, 2) + " GiB");
+  const v = s.vision;
+  if (!v.enabled) setText("side", "off", "dimt");
+  else setText("side", v.fits_now ? `ready (needs ${fmt(v.sidecar_need_gib, 1)} GiB)` :
+               `low RAM (needs ${fmt(v.sidecar_need_gib, 1)} GiB)`, v.fits_now ? "ok" : "warn");
+  const L = s.last_request;
+  if (L) {
+    $("l_pre").textContent = fmt(L.prefill_tps, 0); $("l_dec").textContent = fmt(L.decode_tps, 1);
+    $("l_eps").textContent = fmt(L.spec_emitted_per_step, 2);
+    setText("l_spec", `${L.spec || "–"} · ${L.effort}${L.image ? " · image" : ""}`);
+    setText("l_prompt", `${L.prompt_tokens} · ${L.cached_tokens} (${L.cache_src || "–"})`);
+    setText("l_gen", `${L.gen_tokens} · ${L.finish}`, L.error ? "bad" : "");
+    setText("l_t", `${L.ttft_s != null ? fmt(L.ttft_s, 2) + " s" : "–"} · ${L.total_s != null ? fmt(L.total_s, 1) + " s" : "–"} · ${L.at}`);
+  }
+  const a = s.active, rows = [
+    ["max_ctx", ctxName(a.max_ctx)], ["spec", a.spec], ["vision", a.vision ? "on" : "off"],
+    ["prefix_bank", a.prefix_bank ? a.prefix_bank_path : "off"], ["default_effort", a.default_effort],
+    ["default_max_tokens", a.default_max_tokens], ["safe_max_temp", a.safe_max_temp + " °C"],
+    ["ignore penalties", a.ignore_unsupported_penalties ? "on" : "off"]];
+  const tb = $("active"); tb.textContent = "";
+  for (const [k, val] of rows) {
+    const tr = tb.insertRow(); tr.insertCell().textContent = k;
+    const c = tr.insertCell(); c.textContent = val; if (s.pending_restart.includes(k)) c.className = "warn";
+  }
+  const b = s.prefix_bank;
+  setText("bank", `${fmt(b.disk_gib, 2)} GiB · ${b.files} files${b.enabled ? "" : " (off)"}`);
+  const e = s.engine || {};
+  setText("einfo", e.slots ? `${e.slots} · ${fmt(e.vram_gib, 2)} GiB · ${fmt(e.warm_cap_mib, 0)} MiB` : "–");
+  $("errbox").hidden = !s.last_error; $("errbox").textContent = s.last_error ? "last error: " + s.last_error : "";
+  const pend = s.pending_restart;
+  $("pendbox").hidden = !pend.length || s.state === "restarting";
+  $("pendbox").textContent = pend.length ? "Saved but not active until the engine restarts: " +
+    pend.map((k) => `${k} = ${JSON.stringify(s.settings[k])}`).join(", ") : "";
+  $("cfgpath").textContent = s.ui_config || "(persistence off)";
+  $("explicit").textContent = s.explicit_cli.length ? "overridden now: " + s.explicit_cli.join(", ") : "none now";
+  $("oai").textContent = location.origin + "/v1";
+  const busy = s.state === "restarting" || s.state === "loading";
+  ["b_apply_restart", "b_restart", "b_clear"].forEach((id) => { $(id).disabled = busy; });
+}
+
+let timer = null;
+async function poll() {
+  clearTimeout(timer);
+  try {
+    const s = await api("/api/status");
+    const first = S === null; S = s;
+    if (first || dirty.size === 0) fillForm(s.settings); else renderForm();
+    render(s);
+  } catch (e) {
+    const st = $("state"); st.textContent = "offline"; st.className = "pill offline";
+  }
+  timer = setTimeout(poll, 3000);
+}
+poll();
+</script>
+</body>
+</html>

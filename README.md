@@ -79,9 +79,10 @@ not fit in the warm tier go to the NVMe cold tier. Every block is kept; only its
 ## OpenAI-compatible server
 
 ```bash
-scripts/serve.sh                                       # 127.0.0.1:8080, --max-ctx 262144, --spec mtp+pld
-scripts/serve.sh --max-ctx 1048576 --spec dflash2      # full context
-scripts/serve.sh --port 9000 --prefix-bank prefix_bank/   # + NVMe prefix bank (long shared prompts survive restarts)
+scripts/serve.sh                                       # 127.0.0.1:8080, --max-ctx 262144, --spec mtp+pld, --vision
+scripts/serve.sh --max-ctx 1048576 --spec dflash2+pld  # full context
+scripts/serve.sh --port 9000 --prefix-bank prefix_bank/live  # + NVMe prefix bank (long shared prompts survive restarts)
+scripts/serve.sh --no-vision                           # no image inputs (no sidecar RAM headroom kept)
 ```
 
 The Python process (`scripts/quasar_server.py`, FastAPI + uvicorn, ~160 MiB RSS) holds the tokenizer and the chat
@@ -90,12 +91,40 @@ the thermal governor still applies). The model loads once (~11–15 s). Requests
 wait in FIFO order and receive SSE keep-alive comments. New requests also wait while the GPU is ≥ 88 °C. Ctrl-C stops
 the server cleanly. The engine log is `logs/server_engine.log`.
 
+**Control panel: `http://127.0.0.1:8080/ui`.** It is one self-contained page with no external resources. It
+refreshes every 3 s and shows:
+- the engine state (idle / busy / restarting / loading / error) and the active config;
+- GPU VRAM and the edge / junction / memory temperatures (sysfs);
+- MemAvailable, swap, and the engine and server RSS;
+- the prefix bank's disk use;
+- the last request's prefill and decode tok/s and spec tokens per step.
+
+It changes every runtime setting:
+- engine settings, applied by **Apply & Restart Engine** (~11 s): `max_ctx` 64K/256K/1M, `spec` off/pld/mtp+pld/
+  dflash2+pld, `vision` (default on), and the `prefix_bank` toggle and path;
+- request defaults, applied live by **Apply**: `default_effort` (used when a request sends none; `high` is the
+  template default), `default_max_tokens`, `safe_max_temp`, `vision_threads`, `ignore_unsupported_penalties`, and the
+  sampling defaults.
+
+**Restart Engine** also clears the ROCm host-heap growth. **Clear Prefix Bank** restarts the engine if it has the
+bank open. Settings are saved to `logs/server_ui_config.json`. At launch the precedence is built-in defaults < that
+file < flags given on the command line, so `serve.sh` passes no `--max-ctx/--spec/--vision` of its own. The control
+API is described below.
+
 Endpoints:
 
+- `GET /ui`, `GET /api/status` (telemetry; never waits for the engine), `POST /api/config` (`{setting: value, …,
+  "restart": true|false}`; hot settings apply at once, engine settings at the next restart), `POST /api/restart`,
+  `POST /api/prefix_bank/clear`. Every `POST /api/*` call:
+  - must have `Content-Type: application/json`;
+  - must come from the same origin;
+  - comes only from loopback clients unless the server runs with `--ui-token` (`X-Quasar-Token` header; the page
+    takes `?token=`).
 - `GET /health` (status, busy/queued, server RSS, engine info), `GET /v1/models`, `GET /stats` (engine RSS, heap,
   MemAvailable, VRAM, checkpoints).
 - `POST /v1/chat/completions`, streaming (SSE) and non-streaming:
-  - **messages:** `system | developer | user | assistant | tool`. Text parts. Image parts only with `--vision`.
+  - **messages:** `system | developer | user | assistant | tool`. Text parts. Image parts (`image_url` with a
+    `data:image/...;base64,` URL, as Open WebUI sends them, or a local path) while vision is on; one image per request.
   - **sampling:** `temperature`, `top_p`, `top_k`, `seed`, `max_tokens | max_completion_tokens`, `stop` (strings).
   - **streaming:** `stream_options.include_usage`.
   - **tools:** `tools`, `tool_choice` (`auto | none | required | {function}`).
@@ -107,7 +136,7 @@ Endpoints:
   - `low` → `low`;
   - `medium | high` → `high`;
   - `xhigh` → `xhigh`;
-  - absent → the template default (`high`).
+  - absent → the server's `default_effort` (`high` by default, which gives the same tokens as the template default).
 
   The reasoning is returned in `reasoning_content`, separate from `content`.
 - **Tool calls**: tools are rendered by the model's own encoder (`$MODEL/encoding_qwen4.py`, the `<tools>` block and
@@ -131,11 +160,22 @@ Endpoints:
 - **Refused, never silently changed** (HTTP 400):
   - prompts longer than `--max-ctx` (`context_length_exceeded`). `max_tokens` is clamped to the remaining context,
     and the clamp is reported (`finish_reason: length`, `timings.max_tokens_effective`);
-  - non-neutral `presence/frequency/repetition_penalty` (not in the model card; not implemented);
   - `n > 1`, `logprobs`.
-- **Vision** (`--vision`, off by default). The CPU sidecar (`scripts/vision_sidecar.py`, FP32 vision tower, ~3.6 GiB
-  RSS, ~0 VRAM) runs only while the engine is idle, and only if MemAvailable ≥ 6.1 GiB. Image requests run cold, with
-  spec `off`/`pld`. Measured numbers and the RAM rule are in `docs/phase6_report.md`.
+- **Penalties.** Non-neutral `presence/frequency/repetition_penalty` are not in the model card and not implemented.
+  With `ignore_unsupported_penalties` on (the default; Open WebUI sends them), they are dropped with a warning: a
+  log line and an `X-Quasar-Warning` header. Sampling does not change. With the setting off they get HTTP 400.
+- **Vision** (`--vision`, on by default; `--no-vision`). The CPU sidecar (`scripts/vision_sidecar.py`, FP32 vision
+  tower, 0 VRAM) runs only while the engine is idle. Its peak RSS in the server path is 2.55–2.84 GiB at the
+  448×448 pixel cap.
+  - **RAM gate.** The sidecar runs only if MemAvailable ≥ 5.5 GiB (a 3.5 GiB peak budget + the engine's 2 GiB reserve).
+    Otherwise the request gets HTTP 400.
+  - **Warm tier.** With vision on, the automatic warm-tier cap keeps 3.5 GiB free for it (`--host-extra-mib 3584`).
+    The reserve is not counted twice.
+  - **Per-request mode.** An image request alone runs with spec `pld` (`off` if its mode is off), cold, with no
+    prefix-bank lookup or save. Text requests keep the full server mode, e.g. `mtp+pld` + prefix bank. The first text
+    request after an image resets the image state and can restore from the bank (`scripts/serve_gate.py` case
+    `v2_text_after_image_bank`).
+  - Measured numbers are in `docs/phase6_report.md`.
 
 ```bash
 curl -s 127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
@@ -179,9 +219,10 @@ VRAM peak 14.83 GiB (spec off) / 15.49 GiB (drafters).
 - **One request at a time.** There is no batching.
 - **Host RAM.** It is tight by design (pinned 16.9 GiB arena). Do not run other large processes next to the engine.
   Never run two engines at once.
-- **Vision.** Off by default. With an image, only spec `off`/`pld` (model drafters assume text positions, B5.5), no
-  prefix bank, no reuse.
-- **Penalties.** `presence/frequency/repetition_penalty` are refused (not in the model card).
+- **Vision.** With an image, only spec `off`/`pld` (model drafters assume text positions, B5.5), no prefix bank, no
+  reuse; one image per request. Open WebUI resends earlier images, so a chat can hold only one image: start a new
+  chat for another image.
+- **Penalties.** `presence/frequency/repetition_penalty` are not implemented (dropped with a warning, or refused).
 - **tool_choice.** `required` and named functions are expressed as an extra system instruction; the model's template
   has no forcing control.
 - **Host heap.** The ROCm 7.1 runtime keeps a little host memory per synchronisation call. With the Phase 6

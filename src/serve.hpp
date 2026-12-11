@@ -12,6 +12,7 @@
 //               reuse=0|1    1 (default): exact prefix reuse (live state / checkpoints / prefix bank); 0: cold
 //               save=0|1     prefix bank: save a node at the end of the prompt (default 1 when --prefix-bank)
 //               mm=FILE      vision sidecar output for these ids (image prompt: cold start, spec off or pld only)
+//                            (no prefix-bank lookup or save; the next text request resets, then may use the bank)
 //           CANCEL <id>      stop request <id> at the next chunk / cycle boundary (also before it starts)
 //           RESET            empty context, drop every checkpoint
 //           STATS            -> STATS <json>   (host RSS / heap, MemAvailable, VRAM, context, checkpoints, totals)

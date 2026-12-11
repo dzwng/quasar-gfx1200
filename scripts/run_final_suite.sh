@@ -21,7 +21,7 @@
 #   onem      collect logs/p6/final/onem/summary.log (scripts/run_1m_p6.sh, run separately: ~2-3 h)
 set -uo pipefail
 cd "$(dirname "$0")/.."
-F=logs/p6/final; mkdir -p "$F"
+F="${F:-logs/p6/final}"; mkdir -p "$F"   # F=logs/... writes the run elsewhere
 SUM="$F/summary.log"
 SECTIONS="${SECTIONS:-tok spec prefix p3 sampler serve bench bench64 vision server needle256 gates onem}"
 BIN=build/quasar

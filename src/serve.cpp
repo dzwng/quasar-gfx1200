@@ -419,9 +419,13 @@ class Server {
     int start = 0;
     std::string src = "cold";
     const float* first = nullptr;  // logits of position len - 1 when no forward is needed
-    if (tainted_ || image || !r.reuse) {
+    if (image || !r.reuse) {
       do_reset();
     } else {
+      // after an image prompt the live state and its checkpoints are never reused (placeholder ids are not content):
+      // reset to the empty state first; the prefix bank (text-only nodes) is then consulted exactly as on a fresh
+      // engine, i.e. this is the same path as the first request after start
+      if (tainted_) do_reset();
       const std::vector<int>& h = e_.history();
       const int nc = e_.n_commit();
       int lcp = 0;
