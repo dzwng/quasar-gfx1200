@@ -103,7 +103,12 @@ int ExpertCache::victim() {
 void ExpertCache::fill(int s, int L, int e, bool prefetch) {
   const uint64_t ue = use_epoch_[size_t(s)];
   if (ue > compute_done_) {
-    HIP_CHECK(hipStreamWaitEvent(cp_, use_ev_[ue % kRing], 0));
+    if (sig_) {  // signal mode: the host waits until the compute batch that last read slot s has completed
+      sig_->wait(use_sig_[ue % kRing]);
+      compute_done_ = ue;
+    } else {
+      HIP_CHECK(hipStreamWaitEvent(cp_, use_ev_[ue % kRing], 0));
+    }
     ++st_.copy_waits_on_compute;
   }
   uint8_t* dst = base_ + size_t(s) * ExpertRecord::kBytes;
@@ -121,11 +126,15 @@ void ExpertCache::fill(int s, int L, int e, bool prefetch) {
     k::copy_bytes(dst, src, ExpertRecord::kBytes, cp_);  // kernel copy over PCIe (no runtime heap leak)
   }
   const uint64_t seq = ++copy_seq_;
-  if (seq > uint64_t(kRing) && seq - kRing > copy_done_) {  // ring slot still pending: wait for it
-    HIP_CHECK(hipEventSynchronize(copy_ev_[seq % kRing]));
-    copy_done_ = seq - kRing;
+  if (csig_) {  // signal mode: no event ring, the signal value is the sequence number
+    if (csig_->emit(cp_) != seq) fail("expert cache: copy signal out of step");
+  } else {
+    if (seq > uint64_t(kRing) && seq - kRing > copy_done_) {  // ring slot still pending: wait for it
+      HIP_CHECK(hipEventSynchronize(copy_ev_[seq % kRing]));
+      copy_done_ = seq - kRing;
+    }
+    HIP_CHECK(hipEventRecord(copy_ev_[seq % kRing], cp_));
   }
-  HIP_CHECK(hipEventRecord(copy_ev_[seq % kRing], cp_));
   ready_seq_[size_t(s)] = seq;
   use_epoch_[size_t(s)] = 0;
   const int k = key(L, e);
@@ -168,15 +177,19 @@ ExpertCache::Ref ExpertCache::acquire(int L, int e, int uses) {
   return Ref{base_ + size_t(s) * ExpertRecord::kBytes, seq > copy_done_ ? seq : 0, miss};
 }
 
-void ExpertCache::batch_end() {
+uint64_t ExpertCache::batch_end() {
   const uint64_t ep = epoch_;
   if (ep > uint64_t(kRing) && ep - kRing > compute_done_) {
-    HIP_CHECK(hipEventSynchronize(use_ev_[ep % kRing]));
+    if (sig_) sig_->wait(use_sig_[ep % kRing]);
+    else HIP_CHECK(hipEventSynchronize(use_ev_[ep % kRing]));
     compute_done_ = ep - kRing;
   }
-  HIP_CHECK(hipEventRecord(use_ev_[ep % kRing], cs_));
+  uint64_t v = 0;
+  if (sig_) use_sig_[ep % kRing] = v = sig_->emit(cs_);
+  else HIP_CHECK(hipEventRecord(use_ev_[ep % kRing], cs_));
   ++epoch_;
   pinned_ = 0;
+  return v;
 }
 
 bool ExpertCache::prefetch(int L, int e) {
@@ -197,6 +210,11 @@ bool ExpertCache::prefetch(int L, int e) {
 }
 
 bool ExpertCache::copy_done(uint64_t seq) {
+  if (csig_) {
+    const uint64_t v = *csig_->host;
+    if (v > copy_done_) copy_done_ = v;
+    return seq <= copy_done_;
+  }
   while (copy_done_ < copy_seq_ && copy_done_ < seq) {
     const hipError_t r = hipEventQuery(copy_ev_[(copy_done_ + 1) % kRing]);
     if (r == hipSuccess) ++copy_done_;
@@ -208,6 +226,11 @@ bool ExpertCache::copy_done(uint64_t seq) {
 
 void ExpertCache::wait_copy(uint64_t seq, hipStream_t s) {
   if (seq == 0 || seq <= copy_done_) return;
+  if (csig_) {  // host-side wait: the compute kernels are enqueued only after the copy has completed
+    csig_->wait(seq);
+    copy_done_ = seq;
+    return;
+  }
   HIP_CHECK(hipStreamWaitEvent(s, copy_ev_[seq % kRing], 0));
 }
 

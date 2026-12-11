@@ -15,6 +15,7 @@
 #include "mtp.hpp"
 #include "prefix_bank.hpp"
 #include "sampler.hpp"
+#include "serve.hpp"
 #include "spec.hpp"
 
 using namespace qsr;
@@ -123,6 +124,9 @@ void usage() {
                "            [--prefix-save end|P1,P2,..,end (end)] [--prefix-interval N (0 = off)] [--prefix-readonly]\n"
                "            [--prefix-save-final] [--prefix-no-verify] [--prefix-disk-reserve-gib X (16)]\n"
                "  transfer: [--host-direct on|off]  (kernels read/write small pinned host buffers directly; off = hipMemcpyAsync)\n"
+               "  host    : [--page-cache-mib N (3072)] [--host-extra-mib N (0)] (automatic warm-tier headroom, B5.6)\n"
+               "  serve   : [--serve] (long-lived engine: line protocol on stdin/stdout, src/serve.hpp; logs on stderr)\n"
+               "            [--serve-checkpoints N (6)] (in-memory checkpoint slots for exact prefix reuse)\n"
                "  misc    : [--model DIR] [--ple uring|pread] [--ple-prefetch on|off] [--timing] [--timing-sample N]\n"
                "            [--quiet]\n");
 }
@@ -150,6 +154,8 @@ int main(int argc, char** argv) {
     int bank_interval = 0;
     bool bank_save_final = false;
     bool reserve_set = false, mtp_stream = false;
+    bool serve = false;
+    int serve_checkpoints = 6;
     for (int i = 1; i < argc; ++i) {
       std::string a = argv[i];
       auto next = [&]() -> std::string {
@@ -224,6 +230,10 @@ int main(int argc, char** argv) {
       else if (a == "--vram-ceiling-mib") cfg.vram_ceiling_mib = std::stod(next());
       else if (a == "--vram-margin-mib") cfg.vram_margin_mib = std::stod(next());
       else if (a == "--host-reserve-mib") cfg.host_reserve_mib = std::stod(next());
+      else if (a == "--page-cache-mib") cfg.page_cache_mib = std::stod(next());
+      else if (a == "--host-extra-mib") cfg.extra_host_mib += std::stod(next());
+      else if (a == "--serve") serve = true;
+      else if (a == "--serve-checkpoints") serve_checkpoints = std::stoi(next());
       else if (a == "--arena-threads") cfg.arena.threads = std::stoi(next());
       else if (a == "--arena-buffered") cfg.arena.direct_io = false;
       else if (a == "--arena-pageable-layers") cfg.arena.force_pageable_layers = std::stoi(next());
@@ -253,10 +263,13 @@ int main(int argc, char** argv) {
       else if (a == "-h" || a == "--help") { usage(); return 0; }
       else { usage(); fail("unknown argument " + a); }
     }
-    if (tokens_path.empty()) { usage(); return 2; }
-    std::vector<int> prompt = read_ids(tokens_path);
-    if (prompt.empty()) fail("empty prompt");
-    if (int(prompt.size()) + gen > cfg.max_ctx) fail("prompt + gen exceeds --max-ctx");
+    if (tokens_path.empty() && !serve) { usage(); return 2; }
+    std::vector<int> prompt;
+    if (!serve) {
+      prompt = read_ids(tokens_path);
+      if (prompt.empty()) fail("empty prompt");
+      if (int(prompt.size()) + gen > cfg.max_ctx) fail("prompt + gen exceeds --max-ctx");
+    }
     chunk = std::max(1, chunk);
     cfg.max_rows = chunk;
     const bool spec_on = spec_mode != "off";
@@ -270,11 +283,22 @@ int main(int argc, char** argv) {
       pldp.kmax = std::min(spc.max_k, 7);
       lookup = std::make_unique<PromptLookup>(pldp);
     }
-    if (spec_on) {
+    // B5.6: host headroom of the automatic warm-tier size (placement only)
+    if (model_drafter == "dflash2") cfg.drafter_host_mib = 790.0;   // $MODEL/dflash2 weights (BF16)
+    if (model_drafter == "mtp") cfg.drafter_host_mib = 1670.0;      // mtp.* tensors (BF16, incl. 256 experts)
+    if (!bankc.dir.empty()) cfg.extra_host_mib += 512.0;            // bank write-behind window + chunk buffers
+    if (serve) {
+      // per-request PLD needs the verify buffers; the checkpoint slots are pinned host memory
+      if (!dump_path.empty() || repeat || !dec_path.empty() || !mm_path.empty())
+        fail("--serve: --dump-layers / --repeat-gen / --record-decisions / --mm are CLI tools");
+      cfg.spec = true;
+      cfg.extra_host_mib += serve_checkpoints * mib(Engine::checkpoint_bytes() + (16u << 20));
+    }
+    if (spec_on || serve) {
       if (!dump_path.empty() || repeat) fail("--spec: --dump-layers / --repeat-gen are spec-off tools");
       cfg.spec = true;
       if (!model_drafter.empty() && !reserve_set) cfg.vram_reserve_mib = 128.0;
-      if (model_drafter.empty() && !reserve_set) cfg.vram_reserve_mib = 800.0;  // PLD only: no drafter VRAM
+      if (model_drafter.empty() && !reserve_set) cfg.vram_reserve_mib = serve ? 128.0 : 800.0;  // PLD only: no drafter VRAM
       cfg.before_cache = [&](Engine& e) {
         if (model_drafter == "dflash2") {
           drafter = std::make_unique<Dflash2>(e);
@@ -329,6 +353,18 @@ int main(int argc, char** argv) {
     for (auto& c : eng.arena().by_category()) std::printf(" %s=%.1fMiB", c.first.c_str(), mib(c.second));
     double vram_peak = vram_used_gib();
     std::printf("\n[quasar] VRAM device used after load %.3f GiB (before start %.3f GiB)\n", vram_peak, vram0);
+    if (serve) {
+      ServeOptions so;
+      so.spec_mode = spec_mode;
+      so.checkpoints = serve_checkpoints;
+      so.chunk = chunk;
+      so.spc = spc;
+      so.pldp = pldp;
+      so.bank = bankc;
+      so.profile_save = profile_save;
+      std::fflush(stdout);
+      return run_serve(eng, drafter.get(), so);
+    }
     if (!dec_path.empty()) eng.record_decisions(true);
     if (!mm_path.empty()) {  // Phase 5 vision sidecar: "QMM1" n_tok n_rows delta | map[n_tok] | pos3[3 n_tok] | rows
       if (!model_drafter.empty()) fail("--mm: the model drafters assume text positions; use --spec off or pld");

@@ -22,6 +22,7 @@
 #include "arena.hpp"
 #include "common.hpp"
 #include "expert_cache.hpp"
+#include "gpu_signal.hpp"
 #include "expert_pack.hpp"
 #include "host_arena.hpp"
 #include "kernels.hpp"
@@ -63,6 +64,14 @@ struct EngineConfig {
   double vram_margin_mib = 150.0;           // below the device total
   double vram_reserve_mib = 800.0;          // left free for Phase 4 (DFlash2 + draft KV)
   double host_reserve_mib = 2048.0;         // MemAvailable left after arena + warm KV + buffers
+  // Phase 6 (BLOCKERS B5.6): the AUTOMATIC warm-tier cap also leaves room for what is not pinned but must stay
+  // resident for a long run to make progress without swap thrash: the page-cache working set (PLE rows, embedding
+  // rows, the cold-tier file, prefix-bank streaming), the model drafter's weights (streamed through the page cache at
+  // load), and host buffers the caller adds (serve checkpoints, bank I/O window, a vision sidecar). An explicit
+  // --kv-warm-mib is only checked against the hard budget (MemAvailable - arena - reserve - engine buffers).
+  double page_cache_mib = 3072.0;
+  double drafter_host_mib = 0.0;
+  double extra_host_mib = 0.0;
   HostArenaConfig arena;
   bool ple_uring = true;
   bool ple_prefetch = true;
@@ -196,6 +205,21 @@ class Engine {
   KvStore& kv_store() { return *kv_; }
   void import_finish(const int* toks, int n);  // token history + KV length (after the KV/state imports)
   const std::vector<int>& history() const { return hist_; }
+
+  // ---- Phase 6 serve mode (src/serve.cpp): exact in-memory prefix reuse. Copies run as copy kernels into / out of
+  // a mapped pinned host buffer (no hipMemcpy on the request path, lock §9.7).
+  //   states_out(dst): FP32 GDN states + conv states + PLE conv state (state_bytes()) + the partial block of the
+  //     committed length (KvStore::tail_bytes()) -> dst (device view of mapped host memory). Synchronises.
+  //   rewind(n, src): the store keeps blocks [0, n / 4) of the live path, the partial block and the states come from
+  //     src (taken by states_out at n on the same path). Afterwards the engine is bit-identical to a run that stopped
+  //     at n (scripts/run_serve_gate.sh). Requires n <= n_commit, no pending verify.
+  //   reset(): empty context, zero states (the state of a freshly loaded engine); multimodal input cleared.
+  static size_t checkpoint_bytes() { return state_bytes() + KvStore::tail_bytes(); }
+  void states_out(uint8_t* dst_dev);
+  void rewind(int n, const uint8_t* src_dev);
+  void reset();
+  void clear_multimodal();
+  bool multimodal() const { return mm_map_ != nullptr; }
   void record_decisions(bool on) { rec_ = on; }
   const std::vector<PosDecisions>& decisions() const { return dec_; }
   void write_decisions(const std::string& path) const;
@@ -275,6 +299,7 @@ class Engine {
     uint8_t* host = nullptr;
     uint8_t* dev = nullptr;  // device view of host (host_direct)
     hipEvent_t ev = nullptr;
+    uint64_t sig = 0;  // host_direct: GpuSignal value after the last kernels that read this buffer
     bool used = false;
   };
   Upload up_[2];
@@ -283,6 +308,8 @@ class Engine {
   uint8_t* upload_begin();
   void upload_end(const void* host_src, void* dev_dst, size_t bytes);
   hipEvent_t ev_router_ = nullptr;
+  GpuSignal sig_;   // compute stream
+  GpuSignal csig_;  // copy stream (expert slot fills)  // host_direct: per-layer completion signals (no per-layer hipEventRecord: ROCm 7.1 heap leak)
 
   // timing (--timing)
   std::vector<hipEvent_t> tev_;

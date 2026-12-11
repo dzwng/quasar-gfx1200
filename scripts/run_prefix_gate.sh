@@ -14,7 +14,7 @@
 # Logs: logs/p5/prefix_gate/*. Summary: logs/p5/prefix_gate/summary.log
 set -uo pipefail
 cd "$(dirname "$0")/.."
-D=logs/p5/prefix_gate; mkdir -p "$D"
+D="${D:-logs/p5/prefix_gate}"; mkdir -p "$D"
 SUM="$D/summary.log"; : > "$SUM"
 BIN="${BIN:-build/quasar}"
 GEN="${GEN:-64}"

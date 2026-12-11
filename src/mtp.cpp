@@ -240,6 +240,38 @@ void Mtp::load_state(const uint8_t* host) {
   pending_c_ = pend[1];
 }
 
+void Mtp::state_out(uint8_t* dev, uint8_t* host) {
+  size_t o = 0;
+  auto d2h = [&](const void* p, size_t b) {
+    k::copy_bytes(dev + o, p, b, s_);
+    o += b;
+  };
+  d2h(fr_.units, size_t(kFcap) * k::kUnitBytes);
+  d2h(fr_.rawk, size_t(kFcap) * 4 * kIdxD * 2);
+  d2h(fr_.bk, size_t(kFcap) * kIdxD * 2);
+  d2h(Rsave_, size_t(kWidth) * 4);
+  HIP_CHECK(hipStreamSynchronize(s_));
+  const int32_t pend[2] = {pending_first_ ? 1 : 0, pending_c_};
+  std::memcpy(host + o, pend, 8);
+}
+
+void Mtp::state_in(const uint8_t* dev, const uint8_t* host) {
+  size_t o = 0;
+  auto h2d = [&](void* p, size_t b) {
+    k::copy_bytes(p, dev + o, b, s_);
+    o += b;
+  };
+  h2d(fr_.units, size_t(kFcap) * k::kUnitBytes);
+  h2d(fr_.rawk, size_t(kFcap) * 4 * kIdxD * 2);
+  h2d(fr_.bk, size_t(kFcap) * kIdxD * 2);
+  h2d(Rsave_, size_t(kWidth) * 4);
+  HIP_CHECK(hipStreamSynchronize(s_));
+  int32_t pend[2];
+  std::memcpy(pend, host + o, 8);
+  pending_first_ = pend[0] != 0;
+  pending_c_ = pend[1];
+}
+
 void Mtp::prefill_chunk(Engine& e, const int* prompt, int n_prompt, int p0, int M) {
   // a checkpoint boundary (or a restored prefix) ended at p0: its last cell pairs R_{p0-1} with the token at p0
   if (pending_first_ && pending_c_ == p0 - 1 && p0 >= 1) {

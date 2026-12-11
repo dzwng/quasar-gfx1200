@@ -25,6 +25,8 @@ class Dflash2 : public Drafter {
   size_t state_bytes() const override { return size_t(2) * kLayers * kRing * 256 * 2; }
   void save_state(uint8_t* host) override;
   void load_state(const uint8_t* host) override;
+  void state_out(uint8_t* dev, uint8_t* host) override;
+  void state_in(const uint8_t* dev, const uint8_t* host) override;
   size_t vram_bytes() const override { return vram_; }
   std::string describe() const override;
 

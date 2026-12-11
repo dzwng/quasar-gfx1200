@@ -103,12 +103,19 @@ int SpecStats::covered() const {
 
 void spec_generate(Engine& e, Drafter* d, PromptLookup* pl, Sampler& smp, const SpecConfig& sc,
                    const float* first_logits, int n_prompt, int gen, bool stop, std::vector<int>& out,
-                   std::vector<float>& margins, SpecStats& st) {
+                   std::vector<float>& margins, SpecStats& st, const GenHooks* hk) {
   if (gen <= 0) return;
   std::mt19937_64 drng(sc.debug_seed);
   const int kcap = std::min({sc.max_k, d ? d->max_drafts() : kMaxVerify - 1, kMaxVerify - 1});
   const int pcap = std::min(sc.max_k, kMaxVerify - 1);  // PLD widths (no drafter limit)
-  auto done = [&](int t) { return (stop && (t == 248046 || t == kEos)) || int(out.size()) >= gen; };
+  auto is_stop = [&](int t) {
+    if (hk && hk->stop_ids) return std::find(hk->stop_ids->begin(), hk->stop_ids->end(), t) != hk->stop_ids->end();
+    return t == 248046 || t == kEos;
+  };
+  auto done = [&](int t) { return (stop && is_stop(t)) || int(out.size()) >= gen; };
+  auto notify = [&](int n) {
+    if (hk && hk->on_tokens && n > 0) hk->on_tokens(out.data() + (out.size() - size_t(n)), n);
+  };
   std::deque<int> oov_win;
   int oov_n = 0;
   auto emit = [&](const float* lg) {
@@ -217,7 +224,9 @@ void spec_generate(Engine& e, Drafter* d, PromptLookup* pl, Sampler& smp, const 
   };
 
   int t = emit(first_logits);
+  notify(1);
   if (done(t)) return;
+  if (hk && hk->cancelled && hk->cancelled()) return;
   int k = plan(n_prompt, 0, nullptr, t);
   st.draft_ms += cycle_pre;
   int anchor = t;
@@ -284,7 +293,9 @@ void spec_generate(Engine& e, Drafter* d, PromptLookup* pl, Sampler& smp, const 
       if (pl) pl->note_alt(a, cyc);
     }
     if (pl) pl->note_verify(M, vms + ams);
+    notify(a);
     if (fin) break;
+    if (hk && hk->cancelled && hk->cancelled()) break;
     anchor = t;
     k = plan(p0, a, out.data() + (out.size() - size_t(a)), anchor);
     st.draft_ms += cycle_pre;

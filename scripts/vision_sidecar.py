@@ -151,6 +151,8 @@ def main():
     ap.add_argument("--effort", default="off")
     ap.add_argument("--validate", action="store_true")
     ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--ids", default=None, help="Phase 6 server: prompt ids (the model's own encoder, one "
+                    "<|vision_start|><|image_pad|><|vision_end|>) instead of rendering `text` with the compat template")
     a = ap.parse_args()
     import numpy as np
     import torch
@@ -182,13 +184,16 @@ def main():
     n_img = int(grid.prod()) // cfg["spatial_merge_size"] ** 2
     print(f"[sidecar] image {a.image} {img.size} -> grid {grid.tolist()[0]} = {pv.shape[0]} patches -> {n_img} tokens")
     # ---- 2. prompt ids, one pad per image expanded in token space
-    msgs = []
-    if a.system:
-        msgs.append({"role": "system", "content": a.system})
-    msgs.append({"role": "user", "content": [{"type": "image"}, {"type": "text", "text": a.text}]})
-    text = tok.tokenizer().apply_chat_template(msgs, add_generation_prompt=True, tokenize=False,
-                                               reasoning_effort=a.effort)
-    ids1 = tok.encode(text)
+    if a.ids:
+        ids1 = [int(x) for x in open(a.ids).read().split()]
+    else:
+        msgs = []
+        if a.system:
+            msgs.append({"role": "system", "content": a.system})
+        msgs.append({"role": "user", "content": [{"type": "image"}, {"type": "text", "text": a.text}]})
+        text = tok.tokenizer().apply_chat_template(msgs, add_generation_prompt=True, tokenize=False,
+                                                   reasoning_effort=a.effort)
+        ids1 = tok.encode(text)
     if ids1.count(IMAGE_PAD) != 1:
         raise SystemExit(f"expected one image pad in the rendered prompt, got {ids1.count(IMAGE_PAD)}")
     j = ids1.index(IMAGE_PAD)

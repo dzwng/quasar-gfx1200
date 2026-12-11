@@ -217,6 +217,26 @@ void Dflash2::load_state(const uint8_t* host) {
   }
 }
 
+void Dflash2::state_out(uint8_t* dev, uint8_t* host) {
+  (void)host;
+  const size_t b = size_t(kRing) * 256 * 2;
+  for (int l = 0; l < kLayers; ++l) {
+    k::copy_bytes(dev + size_t(2 * l) * b, ring_k_[l], b, s_);
+    k::copy_bytes(dev + size_t(2 * l + 1) * b, ring_v_[l], b, s_);
+  }
+  HIP_CHECK(hipStreamSynchronize(s_));
+}
+
+void Dflash2::state_in(const uint8_t* dev, const uint8_t* host) {
+  (void)host;
+  const size_t b = size_t(kRing) * 256 * 2;
+  for (int l = 0; l < kLayers; ++l) {
+    k::copy_bytes(ring_k_[l], dev + size_t(2 * l) * b, b, s_);
+    k::copy_bytes(ring_v_[l], dev + size_t(2 * l + 1) * b, b, s_);
+  }
+  HIP_CHECK(hipStreamSynchronize(s_));
+}
+
 void Dflash2::prefill_chunk(Engine& e, const int* prompt, int n_prompt, int p0, int M) {
   (void)prompt;
   const int lo = std::max(p0, n_prompt - (kWin - 1));

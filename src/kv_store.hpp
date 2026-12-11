@@ -33,6 +33,8 @@ struct KvConfig {
   int64_t warm_units = -1;    // -1: min(6 GiB, MemAvailable - 2 GiB) at start
   int64_t host_budget_bytes = -1;  // >= 0: additional cap on the warm pool (engine: MemAvailable before the
                                    // pinned expert arena - arena - reserve - engine buffers)
+  int64_t auto_budget_bytes = -1;  // >= 0: cap of the AUTOMATIC size only (Phase 6, B5.6: the hard budget minus the
+                                   // page-cache / drafter / caller headroom; EngineConfig::page_cache_mib ..)
   std::string cold_dir = "./kv_cold";
   int frontier_tokens = 1024;  // per-layer ring (power of two, >= chunk + 3 + speculative rows)
   int stage_units = 4096;      // staging capacity in units (>= 513)
@@ -89,6 +91,19 @@ class KvStore {
   void import_committed(int qi, int b0, int n, const uint8_t* units, const uint8_t* bkeys, int len_final);
   void import_tail(int qi, int len, const uint8_t* unit, const uint8_t* rawk);
   void import_finish(int len);
+
+  // ---- Phase 6 serve mode: exact in-memory prefix reuse (synchronises; once per request, never per token)
+  // truncate(len): the committed store keeps blocks [0, len / 4) and becomes n_commit = n_total = 4 * (len / 4).
+  // Dropped blocks leave every tier (their slots are freed, their tier-3 copies are marked stale) and are written
+  // again by commit() when the positions are refilled, so the bytes of the kept blocks never change.
+  // tail_out / tail_in: the partial block of a committed length (len % 4 tokens) as device copies into / out of a
+  // mapped host buffer (frontier unit 8 KiB + raw keys 3 x 256 B per layer = tail_bytes()). restore_tail + set_length
+  // after truncate() yield the exact store a run that stopped at len would have.
+  void truncate(int len);
+  static size_t tail_bytes() { return size_t(kNumQsa) * (k::kUnitBytes + 3 * kIdxD * 2); }
+  void tail_out(uint8_t* mapped_dev, int len);        // len = n_commit = n_total; copies queued on the stream
+  void tail_in(const uint8_t* mapped_dev, int len);   // after truncate(len); queued on the stream
+  void set_length(int len);                           // n_commit = n_total = len (after tail_in)
 
   // ---- inspection (synchronises)
   void read_committed_unit(int qi, int b, uint8_t* dst);

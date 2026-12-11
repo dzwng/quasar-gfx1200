@@ -6,6 +6,7 @@
 //   the drafter consumes the kept rows and proposes the next block.
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -50,6 +51,15 @@ struct SpecStats {
   int covered() const;
 };
 
+// Phase 6 serve-mode hooks (all optional; none set = the CLI behaviour). They only observe the emitted tokens or end
+// the generation between cycles (after Engine::accept, so the state is the exact sequential state); they never touch
+// the logits, the sampler or the drafts.
+struct GenHooks {
+  const std::vector<int>* stop_ids = nullptr;           // when `stop`: replaces the default {248046, 248044}
+  std::function<void(const int* toks, int n)> on_tokens;  // tokens emitted by the last cycle, in order
+  std::function<bool()> cancelled;                       // polled before every cycle: true = stop here
+};
+
 // Generates up to `gen` tokens after the prompt (first_logits = logits of the last prompt row). Every emitted
 // token is pushed to out (and its argmax margin to margins). Stops after a stop token when `stop`.
 // d = model drafter (DFlash2 / MTP) or null; pl = prompt lookup (Phase 5, already reset with the prompt) or null.
@@ -57,7 +67,7 @@ struct SpecStats {
 // (optionally extended by the lookup), or there are none (k = 0: a plain decode step in verify mode).
 void spec_generate(Engine& e, Drafter* d, PromptLookup* pl, Sampler& smp, const SpecConfig& sc,
                    const float* first_logits, int n_prompt, int gen, bool stop, std::vector<int>& out,
-                   std::vector<float>& margins, SpecStats& st);
+                   std::vector<float>& margins, SpecStats& st, const GenHooks* hk = nullptr);
 
 std::string spec_report(const SpecStats& st, const PromptLookup* pl = nullptr);
 

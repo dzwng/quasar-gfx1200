@@ -72,3 +72,14 @@
 - Best-mode tok/s (off ≈ 42): prose 60.5 (mtp), code 75.5 (dflash2+pld), cyber 67.7 (mtp+pld), copy 117.7 (dflash2+pld), 64K 55.1 (mtp+pld).
 - Kernel tests 73/73. P3 identity 40/40. `run_all_gates.sh` all green, with artifacts byte-identical to Phase 4 (the §8.2 item is unchanged).
 - Report: `docs/phase5_report.md`. Blockers: `BLOCKERS.md`.
+
+## Phase 6: serve mode, OpenAI-compatible server, warm-tier fix, full 1M run, final suite (DONE; see the report for weak points)
+- Final binary `build/quasar` md5 `3de0401cb44810c5f26026e43a7f9be5`. Report: `docs/phase6_report.md`. Suite: `scripts/run_final_suite.sh` → `logs/p6/final/summary.log`.
+- `quasar --serve` (`src/serve.cpp`): stdin/stdout line protocol, streamed ids, cancel, reset, per-request sampling/drafter/stop ids, `--max-ctx` up to 1,048,576, over-context refused (never truncated). Exact prefix reuse: live state, 6 in-memory checkpoints (complete non-KV state incl. drafter, copied by kernel), prefix bank, cold. Serve gate: 16/16 requests tokens + full final state IDENTICAL to fresh CLI runs.
+- OpenAI-compatible server (`scripts/quasar_server.py`, `scripts/serve.sh`, 127.0.0.1): chat completions stream/non-stream with usage + timings, SSE keep-alive, `reasoning_content`, effort mapping, tool calls incl. streamed deltas and `role: tool`, stop strings, FIFO queue, cancel on disconnect, images via the CPU sidecar with `--vision`. The model's own tokenizer/encoder (23/23 IDENTICAL to `Qwen4Tokenizer`). e2e 29/29 OK; refusals 0/10; server RSS ~158 MiB.
+- Host-heap growth found by the soak (66.5 KiB/token, ROCm 7.1 per-layer events) fixed with `GpuSignal` fences: 1.37 KiB/token; soak 20,217 tokens anon +26.5 MiB (was +623 MiB). BLOCKERS B6.1.
+- B5.6 fixed: automatic warm cap accounts for page cache, drafter, bank, server checkpoints, vision. 256K needle with defaults: no thrash, 2/2 + q0, bank save 5.35 GiB in 15.6 s. Paged == contiguous PASS.
+- Gates on the final binary: spec 38/38, sampler 24/24, prefix 15 IDENTICAL, P3 identity 40/40, kernel tests 73/73, chunked 9/9, paged ×2, replay parity ×4 (min cos 0.9999999, max KLD 1.4e-6), audit §8.2 3/90,690 unchanged, gen == reference; artifacts byte-identical to Phase 5.
+- Speed (T=0, identical outputs): short off 41–43, best 63.2 prose / 75.9 code / 68.2 cyber; 64K 39.3 → 72.3 (mtp+pld), prefill 350 tok/s; 256K 36.0 → 49.5 after restore, prefill 285 tok/s.
+- Full 1M (1,048,441-token prompts, `--max-ctx 1048576`, default tiers): prefill 87.5 min (199.6 tok/s), bank node 21 GiB, needles 3/3, restored spec-off and mtp+pld 128 tokens == fresh (and == the first-pass binary's output); decode 23.7–40.7 tok/s; VRAM device peak 15.567 GiB; MemAvailable min 5.8 GiB. Bank and cold files deleted.
+- Weak points: 1M prefill 88–103 min (B6.2), restore-then-decode at 1M under memory pressure (B6.3), swap bursts during long prefill (B5.6 residual), `top_k 0` slow (B6.4).

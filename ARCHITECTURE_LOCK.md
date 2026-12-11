@@ -247,3 +247,16 @@ A disagreement explained by neither is a bug. Phase 2: all 3 explained (1 by (a)
 6. hipGraph: <= 0.5 % ceiling, not used (B5.1).
 7. Best-mode speed: prose 60.5, code 75.5, security 67.7, copy-heavy 117.7, 64K 55.1, 256K ~39, 720K 30.3 tok/s.
    >= 60 tok/s is NOT met at 64K and beyond.
+
+## 12. Phase 6 amendments (measured; final)
+
+1. ROCm 7.1 rule extended: per-layer `hipEventRecord` / `hipStreamWaitEvent` also retain host heap (66.5 KiB per
+   generated token). Stream completion is signalled by a one-thread kernel writing a sequence number to a pinned
+   host word (`src/gpu_signal.hpp`). Residual growth ~1.4 KiB/token; long-lived servers should be restarted
+   periodically.
+2. Warm KV tier (automatic) = min(6 GiB, MemAvailable − arena − 2 GiB − pinned) further reduced by page-cache
+   allowance (3 GiB), drafter size and 0.5 GiB extra. Paged == contiguous remains bitwise.
+3. Full 1M run DONE: 1,048,441-token prompt, prefill 87.5 min (199.6 tok/s; 88–103 min depending on memory
+   pressure), needles 3/3, device VRAM peak 15.567 GiB, MemAvailable minimum 5.8 GiB.
+4. Server rules: exact token-prefix reuse only; over-context requests are rejected, never truncated; one request at
+   a time; unsupported options (penalties, n > 1, logprobs) return 400; binds 127.0.0.1 by default.

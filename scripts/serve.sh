@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# OpenAI-compatible server for quasar-gfx1200 (Phase 6):
+#   scripts/serve.sh                                   # 127.0.0.1:8080, --max-ctx 262144, --spec mtp+pld
+#   scripts/serve.sh --max-ctx 1048576 --spec dflash2  # full 1M context, DFlash2 drafter
+#   scripts/serve.sh --port 9000 --prefix-bank prefix_bank/   # + NVMe prefix bank for long shared prompts
+#   scripts/serve.sh --vision                          # image inputs via the CPU sidecar (see README: RAM rule)
+# Any option of scripts/quasar_server.py (--help). Sampling defaults = the model card / generation_config.json
+# (temperature 1.0, top_p 0.95, top_k 20); max_tokens 8192 when the request has none.
+# The engine child runs through scripts/safe_run.sh with SAFE_TIMEOUT=0 (no hard timeout; the thermal governor still
+# pauses it at >= 90 C and the server waits with new requests while the GPU is >= SAFE_MAX_TEMP). Engine log:
+# logs/server_engine.log. Stop with Ctrl-C (the engine gets QUIT and exits cleanly).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export HIP_VISIBLE_DEVICES=0 TOKENIZERS_PARALLELISM=false
+export SAFE_MAX_TEMP="${SAFE_MAX_TEMP:-88}"
+PY="${QUASAR_PYTHON:-$(command -v python3)}"
+[ -x build/quasar ] || { echo "build/quasar missing: scripts/build.sh" >&2; exit 2; }
+if pgrep -x quasar >/dev/null; then
+  echo "[serve] another quasar engine is running (one GPU process at a time): stop it first" >&2; exit 3
+fi
+exec "$PY" scripts/quasar_server.py --host 127.0.0.1 --port 8080 --max-ctx 262144 --spec mtp+pld "$@"

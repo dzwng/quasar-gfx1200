@@ -61,6 +61,17 @@ Engine::Engine(const EngineConfig& cfg) : cfg_(cfg) {
   if (avail0 > 0) {
     const long long left = avail0 - (long long)HostArena::bytes() - reserve - engine_pinned;
     cfg_.kv.host_budget_bytes = std::max<long long>(0, left);
+    const long long headroom = (long long)((cfg_.page_cache_mib + cfg_.drafter_host_mib + cfg_.extra_host_mib) *
+                                           1048576.0);
+    cfg_.kv.auto_budget_bytes = std::max<long long>(0, left - headroom);
+    if (cfg_.verbose)
+      std::printf("[host] MemAvailable at start %.2f GiB: arena %.2f GiB, reserve %.2f GiB, engine pinned %.2f GiB -> "
+                  "hard warm budget %.2f GiB; automatic warm cap also leaves page cache %.2f + drafter %.2f + extra "
+                  "%.2f GiB -> %.2f GiB (then min 6 GiB)\n",
+                  avail0 / 1073741824.0, gib(HostArena::bytes()), reserve / 1073741824.0, engine_pinned / 1073741824.0,
+                  std::max<long long>(0, left) / 1073741824.0, cfg_.page_cache_mib / 1024.0,
+                  cfg_.drafter_host_mib / 1024.0, cfg_.extra_host_mib / 1024.0,
+                  cfg_.kv.auto_budget_bytes / 1073741824.0);
   }
   load();
   kv_ = std::make_unique<KvStore>(cfg_.kv, arena_, s_);
@@ -102,6 +113,7 @@ void Engine::init_cache() {
     }
   }
   cache_ = std::make_unique<ExpertCache>(*harena_, arena_, slots, cfg_.cache_policy, s_, cp_);
+  if (cfg_.host_direct) cache_->set_signal(&sig_, &csig_);  // the signal word itself is allocated with the host buffers
   st_.slots = cache_->slots();
   st_.slots_gib = gib(size_t(st_.slots) * ExpertRecord::kBytes);
   if (!cfg_.expert_profile.empty()) {
@@ -129,7 +141,8 @@ Engine::~Engine() {
   cache_.reset();
   for (void* p : {(void*)logits_host_, (void*)resid_host_, (void*)sid_host_, (void*)ids_host_, (void*)sel_host_,
                   (void*)dec_sel_host_, (void*)ple_raw_host_, (void*)embed_rows_host_, (void*)psid_host_,
-                  (void*)up_[0].host, (void*)up_[1].host})
+                  (void*)up_[0].host, (void*)up_[1].host, (void*)sig_.host,
+                  (void*)csig_.host})
     if (p) (void)hipHostFree(p);
   for (auto& u : up_)
     if (u.ev) (void)hipEventDestroy(u.ev);
@@ -311,12 +324,23 @@ void Engine::load() {
     HIP_CHECK(hipEventCreateWithFlags(&u.ev, hipEventDisableTiming));
   }
   HIP_CHECK(hipEventCreateWithFlags(&ev_router_, hipEventDisableTiming));
+  if (cfg_.host_direct) {
+    sig_.host = static_cast<volatile uint64_t*>(hpc(64));
+    *sig_.host = 0;
+    sig_.dev = static_cast<uint64_t*>(hd(const_cast<uint64_t*>(sig_.host)));
+    csig_.host = static_cast<volatile uint64_t*>(hpc(64));
+    *csig_.host = 0;
+    csig_.dev = static_cast<uint64_t*>(hd(const_cast<uint64_t*>(csig_.host)));
+  }
 }
 
 // ============================================================ uploads (pinned, double-buffered)
 uint8_t* Engine::upload_begin() {
   Upload& u = up_[up_i_];
-  if (u.used) HIP_CHECK(hipEventSynchronize(u.ev));
+  if (u.used) {
+    if (cfg_.host_direct) sig_.wait(u.sig);
+    else HIP_CHECK(hipEventSynchronize(u.ev));
+  }
   return u.host;
 }
 void Engine::upload_end(const void* host_src, void* dev_dst, size_t bytes) {
@@ -448,7 +472,7 @@ void Engine::qsa_attend_host(int qi, int p0, int r0, int rn, bool need_sel) {
     }
     k::qsa_attention(q_ + size_t(s) * kQH * kHd, gate_ + size_t(s) * kQH * kHd, kv_->staging(), rows_dev, lists_dev,
                      kIdxTopBlocks, n, max_keys, asc_, attn_ + size_t(s) * kQH * kHd, s_);
-    if (cfg_.host_direct) HIP_CHECK(hipEventRecord(up_[up_i_].ev, s_));
+    if (cfg_.host_direct) up_[up_i_].sig = sig_.emit(s_);
     up_[up_i_].used = true;
     up_i_ ^= 1;
     s += n;
@@ -559,7 +583,9 @@ void Engine::moe(int L, int p0, int M) {
     if (rec_) HIP_CHECK(hipMemcpyAsync(ids_host_, ids_, size_t(M) * kTopK * 4, hipMemcpyDeviceToHost, s_));
     if (pred) HIP_CHECK(hipMemcpyAsync(psid_host_, psid_, size_t(M) * kTopK * 4, hipMemcpyDeviceToHost, s_));
   }
-  HIP_CHECK(hipEventRecord(ev_router_, s_));
+  uint64_t router_sig = 0;
+  if (cfg_.host_direct) router_sig = sig_.emit(s_);
+  else HIP_CHECK(hipEventRecord(ev_router_, s_));
   const uint64_t done_epoch = cache_->last_ended_epoch();  // every batch ended so far precedes ev_router_
   mark(T_ROUTER);
   // shared expert does not depend on the routing: the GPU runs it while the host waits for the ids
@@ -575,7 +601,8 @@ void Engine::moe(int L, int p0, int M) {
   mark(T_SHARED);
   {
     const double t0 = now_s();
-    HIP_CHECK(hipEventSynchronize(ev_router_));
+    if (cfg_.host_direct) sig_.wait(router_sig);
+    else HIP_CHECK(hipEventSynchronize(ev_router_));
     st_.moe_wait_s += now_s() - t0;
   }
   const double th = now_s();
@@ -650,10 +677,11 @@ void Engine::moe(int L, int p0, int M) {
       moe_launch(items_dev + g0, items + g0, g1 - g0, M, members_dev);
       mark(T_EXP_MISS);
     }
-    if (cfg_.host_direct) HIP_CHECK(hipEventRecord(up_[ub_i].ev, s_));
     up_[ub_i].used = true;
     up_i_ ^= 1;
-    cache_->batch_end();
+    // host_direct: the batch-end signal follows the expert kernels, so it also fences this upload buffer
+    const uint64_t bsig = cache_->batch_end();
+    if (cfg_.host_direct) up_[ub_i].sig = bsig;
   }
   if (pred) {  // next-layer prefetch: predicted experts of L+1 (union over the rows), ascending id
     bool want[kExperts] = {false};
@@ -946,7 +974,7 @@ void Engine::export_states(uint8_t* host) {
 }
 
 void Engine::import_states(const uint8_t* host) {
-  if (n_total() != 0 || st_.forwards != 0) fail("import_states: the engine is not fresh");
+  if (n_total() != 0 || vlast_) fail("import_states: the engine is not empty (fresh or reset())");
   HIP_CHECK(hipStreamSynchronize(s_));
   const size_t bs = size_t(kNumGdn) * kGdnVH * kGdnDK * kGdnDV * 4, bc = size_t(kNumGdn) * kGdnQkv * 3 * 4,
                bp = size_t(kPleState) * kWidth * 4;
@@ -956,11 +984,62 @@ void Engine::import_states(const uint8_t* host) {
 }
 
 void Engine::import_finish(const int* toks, int n) {
-  if (n_total() != 0 || st_.forwards != 0) fail("import_finish: the engine is not fresh");
+  if (n_total() != 0 || vlast_) fail("import_finish: the engine is not empty (fresh or reset())");
   for (int i = 0; i < n; ++i)
     if (toks[i] < 0 || toks[i] >= kVocab) fail("import_finish: token id out of range");
   kv_->import_finish(n);
   hist_.assign(toks, toks + n);
+}
+
+// ============================================================ Phase 6: serve-mode checkpoints / rewind / reset
+void Engine::states_out(uint8_t* dst) {
+  if (vlast_) fail("states_out: a verify forward is pending");
+  if (n_total() != n_commit()) fail("states_out: uncommitted tokens present");
+  const size_t bs = size_t(kNumGdn) * kGdnVH * kGdnDK * kGdnDV * 4, bc = size_t(kNumGdn) * kGdnQkv * 3 * 4,
+               bp = size_t(kPleState) * kWidth * 4;
+  k::copy_bytes(dst, S_, bs, s_);
+  k::copy_bytes(dst + bs, conv_, bc, s_);
+  k::copy_bytes(dst + bs + bc, ple_state_, bp, s_);
+  kv_->tail_out(dst + state_bytes(), n_commit());
+  HIP_CHECK(hipStreamSynchronize(s_));
+}
+
+void Engine::rewind(int n, const uint8_t* src) {
+  if (vlast_) fail("rewind: a verify forward is pending");
+  if (n < 0 || n > n_commit() || n_total() != n_commit()) fail("rewind: position outside [0, committed]");
+  const size_t bs = size_t(kNumGdn) * kGdnVH * kGdnDK * kGdnDV * 4, bc = size_t(kNumGdn) * kGdnQkv * 3 * 4,
+               bp = size_t(kPleState) * kWidth * 4;
+  kv_->truncate(n);
+  kv_->tail_in(src + state_bytes(), n);
+  k::copy_bytes(S_, src, bs, s_);
+  k::copy_bytes(conv_, src + bs, bc, s_);
+  k::copy_bytes(ple_state_, src + bs + bc, bp, s_);
+  kv_->set_length(n);  // synchronises
+  hist_.resize(size_t(n));
+  if (rec_)
+    while (!dec_.empty() && dec_.back().pos >= n) dec_.pop_back();
+}
+
+void Engine::reset() {
+  if (vlast_) fail("reset: a verify forward is pending");
+  if (n_total() != n_commit()) rollback_to(n_commit());
+  kv_->truncate(0);
+  HIP_CHECK(hipMemsetAsync(S_, 0, size_t(kNumGdn) * kGdnVH * kGdnDK * kGdnDV * 4, s_));
+  HIP_CHECK(hipMemsetAsync(conv_, 0, size_t(kNumGdn) * kGdnQkv * 3 * 4, s_));
+  HIP_CHECK(hipMemsetAsync(ple_state_, 0, size_t(kPleState) * kWidth * 4, s_));
+  HIP_CHECK(hipStreamSynchronize(s_));
+  hist_.clear();
+  dec_.clear();
+  clear_multimodal();
+}
+
+void Engine::clear_multimodal() {
+  HIP_CHECK(hipStreamSynchronize(s_));
+  for (void* p : {(void*)mm_map_, (void*)mm_pos_, (void*)mm_rows_})
+    if (p) HIP_CHECK(hipFree(p));
+  mm_map_ = mm_pos_ = nullptr;
+  mm_rows_ = nullptr;
+  mm_map_n_ = mm_pos_n_ = mm_delta_ = 0;
 }
 
 // ============================================================ dumps

@@ -2,7 +2,7 @@
 # Run a GPU binary safely (port of inkling-gfx1200 scripts/safe_run.sh):
 #   * HIP_VISIBLE_DEVICES=0 (the RX 9060 XT; device 1 = iGPU/display is never touched)
 #   * refuse to start when GPU0 is at or above SAFE_MAX_TEMP (default 88 C)
-#   * hard timeout SAFE_TIMEOUT seconds (default 600), SIGKILL 5 s after SIGTERM
+#   * hard timeout SAFE_TIMEOUT seconds (default 600; 0 = none, for the server), SIGKILL 5 s after SIGTERM
 # Never uses sudo, never writes /sys, never changes clocks.
 set -euo pipefail
 export HIP_VISIBLE_DEVICES=0
@@ -29,7 +29,9 @@ read_temp() {
     | jq -r '[.. | objects | to_entries[] | select(.key | test("Temperature.*\\(C\\)")) | (.value | tonumber?)] | max // 0' \
     | cut -d. -f1 || echo 0
 }
-timeout --kill-after=5s "${TIMEOUT_SEC}s" "$@" &
+# stdin is passed through explicitly (a background job's stdin is /dev/null otherwise): `quasar --serve` reads its
+# protocol from it. SAFE_TIMEOUT=0 = no timeout (the long-lived server; the thermal governor still applies).
+timeout --kill-after=5s "${TIMEOUT_SEC}s" "$@" <&0 &
 TPID=$!
 (
   paused=0

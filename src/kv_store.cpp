@@ -79,6 +79,8 @@ KvStore::KvStore(const KvConfig& c, DeviceArena& arena, hipStream_t s) : c_(c), 
            std::to_string(avail >> 20) + " MiB - 2 GiB reserve - 256 MiB engine pinned buffers); refusing to start");
   } else {
     long long cap = std::min<long long>(6ll << 30, budget);
+    // B5.6: never below 256 MiB (or the hard budget) because of the headroom terms alone
+    if (c_.auto_budget_bytes >= 0) cap = std::min<long long>(cap, std::max<long long>(c_.auto_budget_bytes, 256ll << 20));
     if (cap < (64ll << 20))
       fail("host memory too low for the warm KV pool after the pinned expert arena (budget " +
            std::to_string(budget >> 20) + " MiB, need >= 64 MiB); refusing to start");
@@ -547,6 +549,79 @@ void KvStore::import_tail(int qi, int len, const uint8_t* unit, const uint8_t* r
 void KvStore::import_finish(int len) {
   if (n_total_ != 0) fail("import_finish: the store is not empty");
   if (len < 0 || len > c_.max_ctx) fail("import_finish: length outside [0, max_ctx]");
+  HIP_CHECK(hipStreamSynchronize(s_));
+  n_total_ = n_commit_ = len;
+}
+
+// ============================================================ Phase 6: serve-mode truncation (exact prefix reuse)
+void KvStore::truncate(int len) {
+  if (n_total_ != n_commit_) fail("truncate: uncommitted tokens present");
+  if (len < 0 || len > n_commit_) fail("truncate: length outside [0, committed]");
+  HIP_CHECK(hipStreamSynchronize(s_));
+  async_pending_ = false;
+  const int nb_new = len / 4, nb_old = nb_commit();
+  if (c_.paged && nb_new < nb_old) {
+    flush_table();  // pending table writes reach the device before the slots are reused
+    for (int qi = 0; qi < kNumQsa; ++qi) {
+      for (int b = nb_new; b < nb_old; ++b) {
+        const int64_t kk = key(qi, b);
+        const int hs = hot_of_[size_t(kk)];
+        if (hs >= 0) {
+          hot_lru_.unlink(hs);
+          hot_of_[size_t(kk)] = -1;
+          hot_key_[size_t(hs)] = -1;
+          hot_pin_[size_t(hs)] = 0;
+          hot_count_[size_t(qi)]--;
+          hot_free_.push_back(hs);
+        }
+        const int ws = warm_of_[size_t(kk)];
+        if (ws >= 0) {
+          warm_lru_.unlink(ws);
+          warm_of_[size_t(kk)] = -1;
+          warm_key_[size_t(ws)] = -1;
+          warm_free_.push_back(ws);
+        }
+        persisted_[size_t(kk)] = 0;  // the tier-3 bytes are stale; a later eviction persists the new block first
+      }
+    }
+    HIP_CHECK(hipStreamSynchronize(s_));
+  }
+  n_commit_ = n_total_ = nb_new * 4;
+}
+
+void KvStore::tail_out(uint8_t* dst, int len) {
+  if (len != n_commit_ || n_total_ != n_commit_) fail("tail_out: length is not the committed length");
+  const int nb = len / 4, t = len % 4;
+  for (int qi = 0; qi < kNumQsa; ++qi) {
+    uint8_t* o = dst + size_t(qi) * (k::kUnitBytes + 3 * kIdxD * 2);
+    if (t == 0) continue;
+    k::copy_bytes(o, fr_unit(qi, nb), kUnitBytes, s_);
+    for (int j = 0; j < t; ++j) {
+      const int pos = nb * 4 + j;
+      k::copy_bytes(o + kUnitBytes + size_t(j) * kIdxD * 2,
+                    fr_rawk_ + (size_t(qi) * c_.frontier_tokens + (pos & (c_.frontier_tokens - 1))) * kIdxD, kIdxD * 2,
+                    s_);
+    }
+  }
+}
+
+void KvStore::tail_in(const uint8_t* src, int len) {
+  const int nb = len / 4, t = len % 4;
+  if (n_total_ != nb * 4 || n_commit_ != nb * 4) fail("tail_in: call truncate(len) first");
+  for (int qi = 0; qi < kNumQsa; ++qi) {
+    const uint8_t* o = src + size_t(qi) * (k::kUnitBytes + 3 * kIdxD * 2);
+    if (t == 0) continue;
+    k::copy_bytes(fr_unit(qi, nb), o, kUnitBytes, s_);
+    for (int j = 0; j < t; ++j) {
+      const int pos = nb * 4 + j;
+      k::copy_bytes(fr_rawk_ + (size_t(qi) * c_.frontier_tokens + (pos & (c_.frontier_tokens - 1))) * kIdxD,
+                    o + kUnitBytes + size_t(j) * kIdxD * 2, kIdxD * 2, s_);
+    }
+  }
+}
+
+void KvStore::set_length(int len) {
+  if (n_total_ != (len / 4) * 4 || n_commit_ != n_total_) fail("set_length: call truncate(len) + tail_in first");
   HIP_CHECK(hipStreamSynchronize(s_));
   n_total_ = n_commit_ = len;
 }

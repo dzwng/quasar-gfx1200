@@ -598,6 +598,12 @@ void gather_single(const int* sel, int pos, const uint8_t* flat, const uint8_t* 
 void copy_units(const UnitCopy& c, int n, hipStream_t s) {
   if (n > 0) copy_units_k<<<n, 256, 0, s>>>(c);
 }
+__global__ void signal_k(uint64_t* flag, uint64_t v) {
+  __threadfence_system();
+  *reinterpret_cast<volatile uint64_t*>(flag) = v;
+  __threadfence_system();
+}
+void signal(uint64_t* flag_dev, uint64_t v, hipStream_t s) { signal_k<<<1, 1, 0, s>>>(flag_dev, v); }
 void copy_bytes(void* dst, const void* src, size_t bytes, hipStream_t s) {
   if (bytes) copy_bytes_k<<<16, 256, 0, s>>>(static_cast<const uint4*>(src), static_cast<uint4*>(dst), bytes / 16);
 }

@@ -25,6 +25,10 @@ class Drafter {
   virtual size_t state_bytes() const { return 0; }
   virtual void save_state(uint8_t* host) { (void)host; }
   virtual void load_state(const uint8_t* host) { (void)host; }
+  // Phase 6 serve checkpoints: the same bytes as save_state / load_state, moved by copy kernels into / out of a mapped
+  // pinned buffer (dev = device view, host = host view of the same memory); no hipMemcpy on the request path.
+  virtual void state_out(uint8_t* dev, uint8_t* host) { (void)dev; save_state(host); }
+  virtual void state_in(const uint8_t* dev, const uint8_t* host) { (void)dev; load_state(host); }
   // Phase 5: draft head over the vocabulary rows [0, n) only (0 or >= vocab: full). Drafts only: the verify
   // decides every token, so output is unchanged; acceptance may change (a target token >= n cannot be drafted).
   void set_draft_vocab(int n) { dv_ = (n <= 0 || n > kVocab) ? kVocab : n; }

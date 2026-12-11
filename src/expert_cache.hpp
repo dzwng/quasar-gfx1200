@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "arena.hpp"
+#include "gpu_signal.hpp"
 #include "host_arena.hpp"
 
 namespace qsr {
@@ -62,8 +63,13 @@ class ExpertCache {
   // Pin + return the record of (L, e) for the current batch; `uses` = rows using it (profile counts).
   Ref acquire(int L, int e, int uses);
   int pinned_in_batch() const { return pinned_; }
-  // The current batch's kernels are enqueued on the compute stream: record its event, unpin its slots.
-  void batch_end();
+  // The current batch's kernels are enqueued on the compute stream: record its event (or emit a GpuSignal),
+  // unpin its slots. Returns the signal value (0 in event mode).
+  uint64_t batch_end();
+  // Phase 6: compute-stream completion through GpuSignal instead of per-batch hipEventRecord (ROCm 7.1 heap leak).
+  // `copy` signals copy completion on the copy stream (one emit per fill, so its value equals the copy sequence
+  // number); waits on copies then happen on the host instead of hipStreamWaitEvent.
+  void set_signal(GpuSignal* compute, GpuSignal* copy) { sig_ = compute; csig_ = copy; }
   // Copy (L, e) into an unpinned slot if absent (no pin, no use count). Returns true if a copy was issued.
   bool prefetch(int L, int e);
   bool resident(int L, int e) const { return slot_of_[size_t(key(L, e))] >= 0; }
@@ -113,6 +119,9 @@ class ExpertCache {
   static constexpr int kRing = 1024;
   hipEvent_t copy_ev_[kRing] = {};
   hipEvent_t use_ev_[kRing] = {};
+  uint64_t use_sig_[kRing] = {};  // signal mode: GpuSignal value emitted at the end of epoch e (index e % kRing)
+  GpuSignal* sig_ = nullptr;
+  GpuSignal* csig_ = nullptr;
   uint64_t copy_seq_ = 0, copy_done_ = 0;
   // pinned staging for pageable arena layers (double buffer)
   uint8_t* stage_[2] = {nullptr, nullptr};
