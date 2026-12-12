@@ -15,7 +15,8 @@ text never is (anti-injection).
 
     GET  /health   GET /v1/models   GET /stats (engine STATS, waits for idle)
     GET  /ui (control panel)   GET /api/status (telemetry, never waits for the engine)
-    POST /api/config {settings..., "restart": bool}   POST /api/restart   POST /api/prefix_bank/clear
+    POST /api/config {settings..., "restart": bool}   POST /api/restart   POST /api/stop   POST /api/start
+    POST /api/prefix_bank/clear
     POST /v1/chat/completions: messages (system|developer|user|assistant|tool; text parts; image parts with --vision),
       stream, stream_options.include_usage, temperature, top_p, top_k, seed, max_tokens | max_completion_tokens,
       stop (strings), tools, tool_choice (auto|none|required|{function}), reasoning_effort | reasoning.effort |
@@ -37,6 +38,13 @@ assume text positions, B5.5), cold, without prefix-bank lookup or save. Text req
 (e.g. mtp+pld + prefix bank); the first one after an image resets and may restore from the bank.
 
 Settings: built-in defaults < logs/server_ui_config.json (written by /api/config) < explicit command-line flags.
+
+Models: `model` is an engine setting (a checkpoint directory; /ui lists the Qwen4 checkpoints in --models-root, by
+default the parent of $MODEL). The engine, the tokenizer and the vision sidecar follow the model the engine runs.
+The prefix bank keeps one subdirectory per model (`<prefix_bank_path>/<model dir name>/`): its node headers check
+the geometry only, which two fine-tunes of one architecture share, so a shared bank would restore the KV of the
+wrong weights. POST /api/stop frees the GPU (the server stays up, requests get 503); /api/start or a restart
+starts it again.
 """
 from __future__ import annotations
 
@@ -66,6 +74,9 @@ ROOT = Path(__file__).resolve().parents[1]
 UI_HTML = ROOT / "scripts/quasar_ui.html"
 sys.path.insert(0, str(ROOT / "scripts"))
 import qwen4_tok  # noqa: E402
+
+DEFAULT_MODEL = str(Path(qwen4_tok.MODEL).expanduser().resolve())  # $MODEL or the built-in default
+MODELS_ROOT = str(Path(DEFAULT_MODEL).parent)  # --models-root
 
 T_IM_START, T_IM_END, T_EOS = 248045, 248046, 248044
 T_THINK, T_THINK_END, T_TOOL, T_TOOL_END = 248068, 248069, 248058, 248059
@@ -712,7 +723,8 @@ def decode_image_url(image: Any) -> bytes:
     raise BadRequest("image_url: only data: URLs and local file paths are supported (no network access)")
 
 
-def run_sidecar(args, ids: list[int], image: str, workdir: Path) -> tuple[list[int], Path]:
+def run_sidecar(args, ids: list[int], image: str, workdir: Path,
+                model: str = DEFAULT_MODEL) -> tuple[list[int], Path]:
     if mem_available_gib() < SIDECAR_NEED_GIB:
         raise BadRequest(f"vision sidecar refused: MemAvailable {mem_available_gib():.2f} GiB < {SIDECAR_NEED_GIB} GiB "
                          f"(sidecar peak {SIDECAR_PEAK_GIB} GiB + the engine's {HOST_RESERVE_GIB} GiB host reserve); "
@@ -722,7 +734,7 @@ def run_sidecar(args, ids: list[int], image: str, workdir: Path) -> tuple[list[i
     (workdir / "in.ids").write_text(" ".join(map(str, ids)) + "\n")
     cmd = [sys.executable, str(ROOT / "scripts/vision_sidecar.py"), str(img), "", str(workdir), "--ids",
            str(workdir / "in.ids"), "--threads", str(args.vision_threads)]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=600, cwd=ROOT)
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=600, cwd=ROOT, env=dict(os.environ, MODEL=model))
     if r.returncode != 0:
         raise BadRequest("vision sidecar failed: " + (r.stderr or r.stdout)[-400:])
     for ln in r.stdout.splitlines():
@@ -743,8 +755,11 @@ SPEC_MODES = ("off", "pld", "mtp", "dflash2", "mtp+pld", "dflash2+pld")
 UI_EFFORTS = ("off", "low", "high", "xhigh")
 MAX_CTX_PRESETS = (65536, 262144, 1048576)
 DEFAULT_BANK_PATH = "prefix_bank/live"
+MODEL_FILES = ("config.json", "model.safetensors.index.json", "tiktoken.model", "tokenizer_config.json",
+               "encoding_qwen4.py")
 # setting -> (args attribute, needs an engine restart)
 SETTINGS: dict[str, tuple[str, bool]] = {
+    "model": ("model", True),
     "max_ctx": ("max_ctx", True),
     "spec": ("spec", True),
     "vision": ("vision", True),
@@ -778,6 +793,85 @@ def bank_dir(path: str) -> Path:
     return (p if p.is_absolute() else ROOT / p).resolve()
 
 
+def model_bank_dir(path: str, model: str) -> Path:
+    """The prefix bank of one model: a subdirectory per checkpoint (states of other weights never restore)."""
+    return bank_dir(path) / Path(model).name
+
+
+def migrate_legacy_bank(path: str) -> None:
+    """Before per-model banks the nodes lived directly in `path`, written by the engine's only model then: $MODEL or
+    the built-in default (= DEFAULT_MODEL). Move them into that model's subdirectory (a rename; skipped while an
+    engine holds the bank lock or when the subdirectory already has an index)."""
+    import fcntl
+
+    src = bank_dir(path)
+    if not (src / "index.txt").is_file():
+        return
+    dst = model_bank_dir(path, DEFAULT_MODEL)
+    if (dst / "index.txt").exists():
+        print(f"[server] legacy prefix bank files in {src} left alone: {dst} already has a bank", file=sys.stderr,
+              flush=True)
+        return
+    try:
+        fd = os.open(src / ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return  # an engine has it open
+        dst.mkdir(parents=True, exist_ok=True)
+        n = 0
+        for e in os.scandir(src):
+            if e.is_file(follow_symlinks=False) and (e.name.endswith((".qpb", ".tok")) or e.name == "index.txt"):
+                os.rename(e.path, dst / e.name)
+                n += 1
+        print(f"[server] prefix bank: moved {n} legacy files {src} -> {dst} (one bank per model)", file=sys.stderr,
+              flush=True)
+    finally:
+        os.close(fd)
+
+
+def is_model_dir(p: Path) -> bool:
+    return p.is_dir() and all((p / f).is_file() for f in MODEL_FILES)
+
+
+def served_name_of(model: str) -> str:
+    """API model id from the checkpoint directory: <family>/<variant>--<org>--<quant> -> <family>-<variant>-<quant>
+    (uncens -> uncensored, the id this server always used for the default checkpoint)."""
+    p = Path(model)
+    parts = p.name.split("--")
+    if len(parts) == 3 and all(parts):
+        variant = {"uncens": "uncensored"}.get(parts[0], parts[0])
+        return f"{p.parent.name}-{variant}-{parts[2]}"
+    return f"{p.parent.name}-{p.name}"
+
+
+def list_models(*extra: str) -> list[dict[str, Any]]:
+    """The Qwen4 checkpoints in MODELS_ROOT (plus `extra` paths, e.g. the one running), by name."""
+    paths: set[Path] = set()
+    try:
+        paths.update(Path(e.path).resolve() for e in os.scandir(MODELS_ROOT) if e.is_dir())
+    except OSError:
+        pass
+    paths.update(Path(x).resolve() for x in extra if x)
+    out = [{"name": p.name, "path": str(p), "served_name": served_name_of(str(p)),
+            "dflash2": (p / "dflash2" / "model.safetensors").is_file()} for p in paths if is_model_dir(p)]
+    return sorted(out, key=lambda m: m["name"])
+
+
+def resolve_model(v: Any) -> str:
+    """A checkpoint directory (absolute, or a name inside MODELS_ROOT) -> its absolute path. Raises BadRequest."""
+    if not isinstance(v, str) or not v.strip():
+        raise BadRequest("model must be a checkpoint directory")
+    p = Path(v.strip()).expanduser()
+    p = (p if p.is_absolute() else Path(MODELS_ROOT) / p).resolve()
+    if not is_model_dir(p):
+        raise BadRequest(f"model {v!r} is not a Qwen4 checkpoint directory (needs {', '.join(MODEL_FILES)})")
+    return str(p)
+
+
 def validate_settings(d: dict, cur: dict[str, Any]) -> dict[str, Any]:
     """Checked, normalised copy of `d` (any subset of SETTINGS). Raises BadRequest."""
     if not isinstance(d, dict):
@@ -807,7 +901,9 @@ def validate_settings(d: dict, cur: dict[str, Any]) -> dict[str, Any]:
     for k, v in d.items():
         if k not in SETTINGS:
             raise BadRequest(f"unknown setting {k!r}; settings: {', '.join(SETTINGS)}")
-        if k == "max_ctx":
+        if k == "model":
+            out[k] = resolve_model(v)
+        elif k == "max_ctx":
             x = num(k, v, int, 4096, 1048576)
             if x % 4:
                 raise BadRequest("max_ctx must be a multiple of 4")
@@ -919,21 +1015,33 @@ def log_tail(path: str | None, n: int = 8) -> str:
 def create_app(args: argparse.Namespace):
     from fastapi.responses import HTMLResponse, RedirectResponse
 
-    tok = qwen4_tok.get()
+    migrate_legacy_bank(args.prefix_bank_path)
     memo = ReasoningMemo()
     temp = TempGate(args.max_temp)
     gpu = GpuSysfs()
+    # "restarting" = an engine transition is running ("transition": restarting | starting | stopping); "stopped" =
+    # stopped from /ui on purpose (the server stays up); "stopping" = the server itself is shutting down
     st: dict[str, Any] = {"lock": None, "engine": None, "engine_cfg": engine_cfg_of(args), "served": 0, "busy": False,
                           "queued": 0, "watch": None, "boot": None, "stopping": False, "restarting": False,
-                          "restarts": 0, "last_error": None, "last": None, "t0": time.time(), "bank_usage": (0.0, None)}
+                          "transition": "restarting", "stopped": False, "restarts": 0, "last_error": None,
+                          "last": None, "t0": time.time(), "bank_usage": (0.0, None),
+                          "tok": qwen4_tok.Qwen4Tok(args.model), "tok_model": args.model}
     log_path = args.engine_log or None
+
+    def served_name() -> str:
+        return args.served_model_name or served_name_of(st["engine_cfg"]["model"])
 
     async def start_engine() -> "Engine":
         """Start `quasar --serve` with the current settings and wait for READY (raises EngineDied)."""
         env = dict(os.environ, HIP_VISIBLE_DEVICES="0", SAFE_TIMEOUT="0",  # no hard timeout; thermal governor kept
                    SAFE_MAX_TEMP=str(int(args.max_temp)))
+        env["MODEL"] = args.model
+        if st["tok_model"] != args.model:  # the tokenizer + chat encoder of the model the engine will run
+            st["tok"] = await asyncio.get_running_loop().run_in_executor(None, qwen4_tok.Qwen4Tok, args.model)
+            st["tok_model"] = args.model
         if args.prefix_bank_on:
-            bank_dir(args.prefix_bank_path).mkdir(parents=True, exist_ok=True)
+            migrate_legacy_bank(args.prefix_bank_path)
+            model_bank_dir(args.prefix_bank_path, args.model).mkdir(parents=True, exist_ok=True)
         eng = Engine(build_engine_cmd(args), env, Path(log_path) if log_path else None)
         st["engine"], st["engine_cfg"] = eng, engine_cfg_of(args)
         eng.start(asyncio.get_running_loop())
@@ -973,6 +1081,7 @@ def create_app(args: argparse.Namespace):
                 await stop_engine(st["engine"])
             if pre is not None:
                 await asyncio.get_running_loop().run_in_executor(None, pre)
+            st["stopped"] = False
             st["restarts"] += 1
             try:
                 await start_engine()
@@ -996,23 +1105,44 @@ def create_app(args: argparse.Namespace):
             st["restarting"] = False
             lock.release()
 
-    def schedule_restart(reason: str, pre=None) -> bool:
+    def schedule_restart(reason: str, pre=None, kind: str = "restarting") -> bool:
         if st["restarting"]:
             return False
-        st["restarting"] = True
+        st["restarting"], st["transition"] = True, kind
         st["restart_task"] = asyncio.get_running_loop().create_task(restart(reason, dict(st["engine_cfg"]), pre))
         return True
+
+    async def stop_task() -> None:
+        """Waits for the running request (FIFO on the engine lock), then stops the engine: the GPU is free, the
+        server stays up (requests get 503 until /api/start or a restart)."""
+        lock: asyncio.Lock = st["lock"]
+        await lock.acquire()
+        try:
+            eng = st["engine"]
+            if eng is not None:
+                await stop_engine(eng)
+            st["engine"], st["stopped"], st["last_error"] = None, True, None
+            print("[server] engine stopped from the control panel (GPU free; start it from /ui)", file=sys.stderr,
+                  flush=True)
+        except Exception as e:  # noqa: BLE001
+            st["last_error"] = f"stop failed: {e}"
+            print(f"[server] {st['last_error']}", file=sys.stderr, flush=True)
+        finally:
+            st["restarting"] = False
+            lock.release()
 
     async def _startup() -> None:
         st["lock"] = asyncio.Lock()
 
         async def boot() -> None:
-            try:
-                await start_engine()
-            except EngineDied as e:
-                if not st["stopping"]:
-                    print(f"[server] {e}", file=sys.stderr, flush=True)
-                    os._exit(1)
+            # under the engine lock: a stop / restart asked for while loading waits until the load is done
+            async with st["lock"]:
+                try:
+                    await start_engine()
+                except EngineDied as e:
+                    if not st["stopping"]:
+                        print(f"[server] {e}", file=sys.stderr, flush=True)
+                        os._exit(1)
 
         async def watch() -> None:
             # an engine that dies on its own (not a restart) leaves the server up in state "error": requests get
@@ -1056,7 +1186,9 @@ def create_app(args: argparse.Namespace):
     def state_name() -> str:
         eng: Engine | None = st["engine"]
         if st["restarting"]:
-            return "restarting"
+            return st["transition"]
+        if st["stopped"]:
+            return "stopped"
         if eng is None or (not eng.ready.is_set() and not eng.dead):
             return "loading"
         if eng.dead:
@@ -1101,17 +1233,19 @@ def create_app(args: argparse.Namespace):
     @app.get("/v1/models")
     async def models():
         n = st["engine_cfg"]["max_ctx"]
-        return {"object": "list", "data": [{"id": args.served_model_name, "object": "model", "created": int(time.time()),
+        return {"object": "list", "data": [{"id": served_name(), "object": "model", "created": int(time.time()),
                                             "owned_by": "quasar-gfx1200", "context_length": n, "max_model_len": n}]}
 
     @app.get("/stats")
     async def stats():
         eng: Engine = st["engine"]
+        if st["stopped"]:
+            return err(503, "the engine is stopped (start it from /ui)", "server_error")
         if eng is None or not eng.ready.is_set():
             return err(503, "model is still loading", "server_error")
         async with st["lock"]:
             eng = st["engine"]
-            if eng.dead:
+            if eng is None or eng.dead:
                 return err(500, "engine process died", "server_error")
             line = await eng.control("STATS")
         d = json.loads(line[6:])
@@ -1137,13 +1271,14 @@ def create_app(args: argparse.Namespace):
         qpid = eng.engine_pid() if eng is not None and not eng.dead else None
         cur = settings_of(args)
         ecfg = st["engine_cfg"]
-        bpath = bank_dir(cur["prefix_bank_path"])
+        bpath = model_bank_dir(cur["prefix_bank_path"], cur["model"])
         t_bank, use = st["bank_usage"]
         if use is None or use[0] != bpath or time.time() - t_bank > 10.0:
             use = (bpath, *dir_usage(bpath))
             st["bank_usage"] = (time.time(), use)
         return {
-            "state": state_name(), "queued": st["queued"], "served": st["served"], "restarts": st["restarts"],
+            "state": state_name(), "stopped": st["stopped"], "queued": st["queued"], "served": st["served"],
+            "restarts": st["restarts"], "served_model_name": served_name(),
             "uptime_s": round(time.time() - st["t0"], 1),
             "engine_uptime_s": round(time.time() - eng.t_start, 1) if eng is not None and not eng.dead else None,
             "active": {**ecfg, **{k: v for k, v in cur.items() if k not in RESTART_KEYS}},
@@ -1151,7 +1286,8 @@ def create_app(args: argparse.Namespace):
             "pending_restart": [k for k in RESTART_KEYS if cur[k] != ecfg.get(k)],
             "explicit_cli": sorted(args.explicit), "ui_config": args.ui_config or None,
             "choices": {"max_ctx": MAX_CTX_PRESETS, "spec": SPEC_MODES, "default_effort": UI_EFFORTS,
-                        "default_max_tokens": (8192, 16384, 32768), "cpu_count": os.cpu_count()},
+                        "default_max_tokens": (8192, 16384, 32768), "cpu_count": os.cpu_count(),
+                        "models": list_models(cur["model"], ecfg["model"]), "models_root": MODELS_ROOT},
             "gpu": {**gpu.read(), "gate_temp_c": temp.val},
             "host": {"mem_available_gib": round(avail, 2), "mem_total_gib": round(mi.get("MemTotal", 0.0), 2),
                      "swap_used_gib": round(mi.get("SwapTotal", 0.0) - mi.get("SwapFree", 0.0), 2),
@@ -1160,8 +1296,9 @@ def create_app(args: argparse.Namespace):
             "vision": {"enabled": ecfg["vision"], "sidecar_need_gib": SIDECAR_NEED_GIB,
                        "headroom_reserved_gib": SIDECAR_PEAK_GIB if ecfg["vision"] else 0.0,
                        "fits_now": avail >= SIDECAR_NEED_GIB},
-            "prefix_bank": {"enabled": ecfg["prefix_bank"], "path": cur["prefix_bank_path"],
-                            "engine_path": ecfg["prefix_bank_path"] if ecfg["prefix_bank"] else None,
+            "prefix_bank": {"enabled": ecfg["prefix_bank"], "path": cur["prefix_bank_path"], "model_dir": str(bpath),
+                            "engine_path": str(model_bank_dir(ecfg["prefix_bank_path"], ecfg["model"]))
+                            if ecfg["prefix_bank"] else None,
                             "disk_gib": round(use[1], 3), "files": use[2]},
             "last_request": st["last"],
             "engine": eng.info if eng is not None else {},
@@ -1195,7 +1332,8 @@ def create_app(args: argparse.Namespace):
         save_ui_config(args.ui_config, args)
         changed = sorted(k for k in new if new[k] != before[k])
         pending = [k for k in RESTART_KEYS if getattr(args, SETTINGS[k][0]) != st["engine_cfg"].get(k)]
-        started = schedule_restart("settings: " + ", ".join(pending or ["manual"])) if want_restart else False
+        started = schedule_restart("settings: " + ", ".join(pending or ["manual"]),
+                                   kind="starting" if st["stopped"] else "restarting") if want_restart else False
         if changed:
             print(f"[server] settings changed: {', '.join(f'{k}={new[k]}' for k in changed)}"
                   + (" (engine restart pending)" if pending and not started else ""), file=sys.stderr, flush=True)
@@ -1208,16 +1346,42 @@ def create_app(args: argparse.Namespace):
         g = control_guard(request)
         if g is not None:
             return g
-        if not schedule_restart("manual (clears the ROCm host-heap growth)"):
+        if not schedule_restart("manual (clears the ROCm host-heap growth)",
+                                kind="starting" if st["stopped"] else "restarting"):
             return err(409, "a restart is already in progress")
         return JSONResponse({"ok": True, "restarting": True}, status_code=202)
+
+    @app.post("/api/stop")
+    async def api_stop(request: Request):
+        g = control_guard(request)
+        if g is not None:
+            return g
+        if st["restarting"]:
+            return err(409, f"the engine is {st['transition']}; try again when it is done")
+        if st["stopped"]:
+            return {"ok": True, "stopped": True}
+        st["restarting"], st["transition"] = True, "stopping"
+        st["restart_task"] = asyncio.get_running_loop().create_task(stop_task())
+        return JSONResponse({"ok": True, "stopping": True, "waits_for_request": st["busy"]}, status_code=202)
+
+    @app.post("/api/start")
+    async def api_start(request: Request):
+        g = control_guard(request)
+        if g is not None:
+            return g
+        eng = st["engine"]
+        if not st["stopped"] and eng is not None and not eng.dead:
+            return err(409, "the engine is already running (use restart)")
+        if not schedule_restart("start", kind="starting"):
+            return err(409, f"the engine is {st['transition']}; try again when it is done")
+        return JSONResponse({"ok": True, "starting": True}, status_code=202)
 
     @app.post("/api/prefix_bank/clear")
     async def api_bank_clear(request: Request):
         g = control_guard(request)
         if g is not None:
             return g
-        path = bank_dir(args.prefix_bank_path)
+        path = model_bank_dir(args.prefix_bank_path, args.model)
         ecfg = st["engine_cfg"]
         res: dict[str, Any] = {}
 
@@ -1227,7 +1391,8 @@ def create_app(args: argparse.Namespace):
 
         st["bank_usage"] = (0.0, None)
         eng = st["engine"]
-        if ecfg["prefix_bank"] and bank_dir(ecfg["prefix_bank_path"]) == path and eng is not None and not eng.dead:
+        if (ecfg["prefix_bank"] and model_bank_dir(ecfg["prefix_bank_path"], ecfg["model"]) == path
+                and eng is not None and not eng.dead):
             # the engine has this bank open (index in memory, flock): clear it between stop and start
             if not schedule_restart("clear the prefix bank", pre):
                 return err(409, "a restart is already in progress")
@@ -1241,6 +1406,8 @@ def create_app(args: argparse.Namespace):
     @app.post("/v1/chat/completions")
     async def chat(request: Request):
         eng: Engine = st["engine"]
+        if st["stopped"] or (st["restarting"] and st["transition"] == "stopping"):
+            return err(503, "the engine is stopped (start it from /ui)", "server_error")
         if not st["restarting"]:  # during a restart the request queues on the engine lock
             if eng is None or not eng.ready.is_set():
                 return err(503, "model is still loading", "server_error")
@@ -1270,6 +1437,7 @@ def create_app(args: argparse.Namespace):
             print(f"[server] warning: {'; '.join(warnings)}", file=sys.stderr, flush=True)
         ecfg = st["engine_cfg"]
         try:
+            tok = st["tok"]  # during a model switch: the old model's (identical for one family's fine-tunes)
             prompt, tools = build_prompt(tok, body, memo, ecfg["vision"], args.default_effort)
         except BadRequest as e:
             return err(400, str(e))
@@ -1310,7 +1478,7 @@ def create_app(args: argparse.Namespace):
         stream = bool(body.get("stream"))
         include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
         job = Job(eng, tok, memo, prompt, tools, params, stop, args, st, temp)
-        model_name = body.get("model") or args.served_model_name
+        model_name = body.get("model") or served_name()
         hdr = {"X-Quasar-Warning": "; ".join(warnings)} if warnings else {}
         if stream:
             return StreamingResponse(job.sse(request, model_name, include_usage), media_type="text/event-stream",
@@ -1369,7 +1537,8 @@ class Job:
         try:
             self.eng = self.st["engine"]  # the engine may have been restarted while this request was queued
             if self.eng is None or self.eng.dead or not self.eng.ready.is_set():
-                raise EngineDied("engine is not running (see /ui: last error, Restart Engine)")
+                raise EngineDied("the engine is stopped (start it from /ui)" if self.st["stopped"] else
+                                 "engine is not running (see /ui: last error, Restart Engine)")
             while self.temp.current() >= self.args.max_temp:  # thermal gate before starting new work
                 yield ("ping", None)
                 await asyncio.sleep(5)
@@ -1382,7 +1551,8 @@ class Job:
                 tmpdir = tempfile.mkdtemp(prefix="qvision_", dir=str(ROOT / "logs"))
                 try:
                     ids, mm = await asyncio.get_running_loop().run_in_executor(
-                        None, run_sidecar, self.args, ids, self.prompt.images[0], Path(tmpdir))
+                        None, run_sidecar, self.args, ids, self.prompt.images[0], Path(tmpdir),
+                        self.st["engine_cfg"]["model"])
                 except BadRequest as e:
                     self.info.update(error=str(e), bad_request=True)
                     yield ("error", str(e))
@@ -1648,10 +1818,10 @@ class Job:
 
 
 def build_engine_cmd(a: argparse.Namespace) -> list[str]:
-    cmd = [str(ROOT / "scripts/safe_run.sh"), str(ROOT / a.binary), "--serve", "--max-ctx", str(a.max_ctx),
-           "--spec", a.spec, "--serve-checkpoints", str(a.checkpoints)]
+    cmd = [str(ROOT / "scripts/safe_run.sh"), str(ROOT / a.binary), "--serve", "--model", a.model,
+           "--max-ctx", str(a.max_ctx), "--spec", a.spec, "--serve-checkpoints", str(a.checkpoints)]
     if a.prefix_bank_on:
-        cmd += ["--prefix-bank", str(bank_dir(a.prefix_bank_path))]
+        cmd += ["--prefix-bank", str(model_bank_dir(a.prefix_bank_path, a.model))]
     if a.vision:
         # the automatic warm-tier cap keeps the sidecar's peak free (the engine's own 2 GiB reserve is separate)
         cmd += ["--host-extra-mib", str(int(SIDECAR_PEAK_GIB * 1024))]
@@ -1664,7 +1834,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--binary", default="build/quasar")
-    ap.add_argument("--served-model-name", default="qwen4-35b-a3b-uncensored-nvfp4")
+    ap.add_argument("--model", default=DEFAULT_MODEL,
+                    help="checkpoint directory (default $MODEL or the built-in one; /ui can switch it)")
+    ap.add_argument("--models-root", default=MODELS_ROOT,
+                    help="directory whose Qwen4 checkpoint subdirectories /ui offers (default: the parent of $MODEL)")
+    ap.add_argument("--served-model-name", default="",
+                    help="API model id (default: from the checkpoint directory, e.g. qwen4-35b-a3b-uncensored-nvfp4)")
     ap.add_argument("--max-ctx", type=int, default=262144, help="context limit (<= 1048576)")
     ap.add_argument("--spec", default="mtp+pld", choices=SPEC_MODES,
                     help="server default mode and the model drafter loaded; output is identical for all (Lock 3)")
@@ -1702,6 +1877,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         act.default = argparse.SUPPRESS
     given = set(vars(probe.parse_args(argv)))
     a.explicit = {k for d in given for k in DEST_SETTINGS.get(d, (d,)) if k in SETTINGS}
+    global MODELS_ROOT
+    MODELS_ROOT = str(Path(a.models_root).expanduser().resolve())
+    try:
+        a.model = resolve_model(a.model)
+    except BadRequest as e:
+        ap.error(f"--model: {e}")
     if "SAFE_MAX_TEMP" in os.environ and "safe_max_temp" not in a.explicit and os.environ["SAFE_MAX_TEMP"] != "88":
         a.explicit.add("safe_max_temp")  # a non-default SAFE_MAX_TEMP from the environment counts as explicit
     a.prefix_bank_on = bool(a.prefix_bank)

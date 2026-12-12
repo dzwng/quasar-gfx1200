@@ -19,8 +19,11 @@
   header h1 span { color: var(--dim); font-weight: 400; }
   .pill { font: 600 12px var(--mono); padding: 3px 10px; border-radius: 999px; text-transform: uppercase;
           border: 1px solid currentColor; }
-  .pill.idle { color: var(--ok); } .pill.busy { color: var(--busy); } .pill.restarting, .pill.loading { color: var(--restart); }
-  .pill.error, .pill.offline { color: var(--bad); }
+  .pill.idle { color: var(--ok); } .pill.busy { color: var(--busy); }
+  .pill.restarting, .pill.loading, .pill.starting, .pill.stopping { color: var(--restart); }
+  .pill.error, .pill.offline { color: var(--bad); } .pill.stopped { color: var(--dim); }
+  header .model { font: 12px var(--mono); color: var(--text); background: var(--panel2); border: 1px solid var(--line);
+                  border-radius: 6px; padding: 3px 8px; }
   header .meta { color: var(--dim); font: 12px var(--mono); margin-left: auto; text-align: right; }
   main { padding: 18px 22px 40px; max-width: 1400px; margin: 0 auto; }
   .grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
@@ -90,6 +93,7 @@
 <header>
   <h1>quasar-gfx1200 <span>· control panel</span></h1>
   <span id="state" class="pill offline">offline</span>
+  <span class="model" id="hmodel" title="model the engine runs">–</span>
   <div class="meta" id="meta">–</div>
 </header>
 <main>
@@ -146,6 +150,8 @@
   <section class="controls">
     <div class="card">
       <h2>Engine <span class="tag">restart</span></h2>
+      <div class="row"><label>model<small id="model_hint">checkpoint directory</small></label>
+        <div class="inline"><select data-key="model" id="model_sel"></select></div></div>
       <div class="row"><label>max_ctx<small>context window</small></label>
         <div class="seg" data-key="max_ctx" data-type="int">
           <button data-v="65536">64K</button><button data-v="262144">256K</button><button data-v="1048576">1M</button>
@@ -157,7 +163,7 @@
         </div></div>
       <div class="row"><label>vision<small>CPU sidecar; image requests run pld, cold, no bank</small></label>
         <div class="inline"><label class="switch"><input type="checkbox" data-key="vision"><span></span></label></div></div>
-      <div class="row"><label>prefix bank<small>NVMe, byte-exact restore</small></label>
+      <div class="row"><label>prefix bank<small>NVMe, byte-exact restore; one subdirectory per model</small></label>
         <div class="inline"><label class="switch"><input type="checkbox" data-key="prefix_bank"><span></span></label>
           <input type="text" data-key="prefix_bank_path" placeholder="prefix_bank/live" style="max-width:240px"></div></div>
     </div>
@@ -190,6 +196,7 @@
     <button class="btn" id="b_apply">Apply</button>
     <button class="btn primary" id="b_apply_restart">Apply &amp; Restart Engine</button>
     <button class="btn" id="b_restart">Restart Engine</button>
+    <button class="btn danger" id="b_stop">Stop Engine</button>
     <button class="btn danger" id="b_clear">Clear Prefix Bank</button>
     <button class="btn" id="b_revert">Discard edits</button>
     <span id="msg"></span>
@@ -204,13 +211,15 @@ const $ = (id) => document.getElementById(id);
 const qs = new URLSearchParams(location.search + "&" + location.hash.slice(1));
 if (qs.get("token")) sessionStorage.setItem("quasar_token", qs.get("token"));
 const TOKEN = sessionStorage.getItem("quasar_token") || "";
-const RESTART_KEYS = ["max_ctx", "spec", "vision", "prefix_bank", "prefix_bank_path"];
+const RESTART_KEYS = ["model", "max_ctx", "spec", "vision", "prefix_bank", "prefix_bank_path"];
 let S = null, form = {}, dirty = new Set();
 
 function fmt(v, d = 1) { return v === null || v === undefined || Number.isNaN(v) ? "–" : Number(v).toFixed(d); }
 function ctxName(n) { return n >= 1048576 ? (n / 1048576) + "M" : n >= 1024 ? (n / 1024) + "K" : String(n); }
 function tempClass(t, lim) { return t >= lim ? "bad" : t >= lim - 10 ? "warn" : "ok"; }
 function setText(id, txt, cls) { const e = $(id); e.textContent = txt; e.className = cls || ""; }
+function baseName(p) { return String(p || "").replace(/\/+$/, "").split("/").pop() || "–"; }
+function shown(k, v) { return k === "model" ? baseName(v) : JSON.stringify(v); }
 
 async function api(path, body) {
   const opt = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" },
@@ -235,6 +244,13 @@ function renderForm() {
       const b = document.createElement("button"); b.dataset.v = v; b.dataset.custom = "1";
       b.textContent = k === "max_ctx" ? ctxName(+v) : v; b.classList.add("on"); seg.appendChild(b);
     }
+  });
+  document.querySelectorAll("select[data-key]").forEach((sel) => {
+    const k = sel.dataset.key, v = form[k] ?? "";
+    if (v && ![...sel.options].some((o) => o.value === v)) {
+      const o = document.createElement("option"); o.value = v; o.textContent = baseName(v); sel.appendChild(o);
+    }
+    if (document.activeElement !== sel || !dirty.has(k)) sel.value = v;
   });
   document.querySelectorAll("input[data-key]").forEach((inp) => {
     const k = inp.dataset.key;
@@ -263,6 +279,9 @@ document.querySelectorAll("input[data-key]").forEach((inp) => inp.addEventListen
     if (inp.dataset.type === "float") return setField(k, inp.value === "" ? "" : parseFloat(inp.value));
     setField(k, inp.value);
   }));
+document.querySelectorAll("select[data-key]").forEach((sel) => sel.addEventListener("change", () => {
+  setField(sel.dataset.key, sel.value);
+}));
 document.querySelectorAll("[data-preset]").forEach((b) => b.addEventListener("click", () => {
   setField("default_max_tokens", parseInt(b.dataset.preset, 10));
 }));
@@ -290,7 +309,21 @@ $("b_apply").onclick = () => apply(false);
 $("b_apply_restart").onclick = () => apply(true);
 $("b_revert").onclick = () => { if (S) fillForm(S.settings); msg(""); };
 $("b_restart").onclick = async () => {
-  try { await api("/api/restart", {}); msg("engine restarting…", "ok"); poll(); } catch (e) { msg(e.message, "bad"); }
+  const start = S && S.stopped;
+  try {
+    await api(start ? "/api/start" : "/api/restart", {});
+    msg(start ? "engine starting…" : "engine restarting…", "ok"); poll();
+  } catch (e) { msg(e.message, "bad"); }
+};
+$("b_stop").onclick = async () => {
+  const busy = S && (S.state === "busy" || S.queued > 0);
+  if (!confirm("Stop the engine and free the GPU?\nThe server stays up; chat requests get HTTP 503 until you start it again." +
+               (busy ? "\nThe running request finishes first." : ""))) return;
+  try {
+    const r = await api("/api/stop", {});
+    msg(r.stopping ? (r.waits_for_request ? "stopping after the running request…" : "engine stopping…") : "engine stopped", "ok");
+    poll();
+  } catch (e) { msg(e.message, "bad"); }
 };
 $("b_clear").onclick = async () => {
   const p = S ? S.prefix_bank.path : "the prefix bank";
@@ -304,8 +337,25 @@ $("b_clear").onclick = async () => {
 };
 
 // ---- telemetry
+function fillModels(s) {
+  const sel = $("model_sel"), models = s.choices.models || [];
+  const key = JSON.stringify(models.map((m) => m.path));
+  if (sel.dataset.list !== key) {
+    sel.dataset.list = key; sel.textContent = "";
+    for (const m of models) {
+      const o = document.createElement("option"); o.value = m.path;
+      o.textContent = m.name + (m.dflash2 ? "" : " (no dflash2)"); o.title = m.path; sel.appendChild(o);
+    }
+    renderForm();
+  }
+  $("model_hint").textContent = `${models.length} found in ${baseName(s.choices.models_root)}/`;
+  $("model_hint").title = s.choices.models_root;
+}
+
 function render(s) {
   const st = $("state"); st.textContent = s.state; st.className = "pill " + s.state;
+  fillModels(s);
+  $("hmodel").textContent = baseName(s.active.model) + " · " + s.served_model_name;
   const up = s.engine_uptime_s != null ? Math.round(s.engine_uptime_s) + " s" : "–";
   $("meta").textContent = `served ${s.served} · queued ${s.queued} · restarts ${s.restarts} · engine up ${up}`;
   const g = s.gpu || {};
@@ -342,7 +392,7 @@ function render(s) {
     setText("l_t", `${L.ttft_s != null ? fmt(L.ttft_s, 2) + " s" : "–"} · ${L.total_s != null ? fmt(L.total_s, 1) + " s" : "–"} · ${L.at}`);
   }
   const a = s.active, rows = [
-    ["max_ctx", ctxName(a.max_ctx)], ["spec", a.spec], ["vision", a.vision ? "on" : "off"],
+    ["model", baseName(a.model)], ["max_ctx", ctxName(a.max_ctx)], ["spec", a.spec], ["vision", a.vision ? "on" : "off"],
     ["prefix_bank", a.prefix_bank ? a.prefix_bank_path : "off"], ["default_effort", a.default_effort],
     ["default_max_tokens", a.default_max_tokens], ["safe_max_temp", a.safe_max_temp + " °C"],
     ["ignore penalties", a.ignore_unsupported_penalties ? "on" : "off"]];
@@ -353,18 +403,22 @@ function render(s) {
   }
   const b = s.prefix_bank;
   setText("bank", `${fmt(b.disk_gib, 2)} GiB · ${b.files} files${b.enabled ? "" : " (off)"}`);
+  $("bank").title = b.model_dir;
   const e = s.engine || {};
   setText("einfo", e.slots ? `${e.slots} · ${fmt(e.vram_gib, 2)} GiB · ${fmt(e.warm_cap_mib, 0)} MiB` : "–");
   $("errbox").hidden = !s.last_error; $("errbox").textContent = s.last_error ? "last error: " + s.last_error : "";
   const pend = s.pending_restart;
   $("pendbox").hidden = !pend.length || s.state === "restarting";
   $("pendbox").textContent = pend.length ? "Saved but not active until the engine restarts: " +
-    pend.map((k) => `${k} = ${JSON.stringify(s.settings[k])}`).join(", ") : "";
+    pend.map((k) => `${k} = ${shown(k, s.settings[k])}`).join(", ") : "";
   $("cfgpath").textContent = s.ui_config || "(persistence off)";
   $("explicit").textContent = s.explicit_cli.length ? "overridden now: " + s.explicit_cli.join(", ") : "none now";
   $("oai").textContent = location.origin + "/v1";
-  const busy = s.state === "restarting" || s.state === "loading";
-  ["b_apply_restart", "b_restart", "b_clear"].forEach((id) => { $(id).disabled = busy; });
+  const busy = ["restarting", "loading", "starting", "stopping"].includes(s.state);
+  ["b_apply_restart", "b_restart", "b_clear", "b_stop"].forEach((id) => { $(id).disabled = busy; });
+  if (s.stopped) $("b_stop").disabled = true;
+  $("b_restart").textContent = s.stopped ? "Start Engine" : "Restart Engine";
+  $("b_apply_restart").textContent = s.stopped ? "Apply & Start Engine" : "Apply & Restart Engine";
 }
 
 let timer = null;

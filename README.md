@@ -93,21 +93,30 @@ the server cleanly. The engine log is `logs/server_engine.log`.
 
 **Control panel: `http://127.0.0.1:8080/ui`.** It is one self-contained page with no external resources. It
 refreshes every 3 s and shows:
-- the engine state (idle / busy / restarting / loading / error) and the active config;
+- the engine state (idle / busy / restarting / loading / starting / stopping / stopped / error), the model it runs
+  and the active config;
 - GPU VRAM and the edge / junction / memory temperatures (sysfs);
 - MemAvailable, swap, and the engine and server RSS;
 - the prefix bank's disk use;
 - the last request's prefill and decode tok/s and spec tokens per step.
 
 It changes every runtime setting:
-- engine settings, applied by **Apply & Restart Engine** (~11 s): `max_ctx` 64K/256K/1M, `spec` off/pld/mtp+pld/
-  dflash2+pld, `vision` (default on), and the `prefix_bank` toggle and path;
+- engine settings, applied by **Apply & Restart Engine** (~11 s; longer for a model whose weights are not in the page
+  cache yet): `model` (the Qwen4 checkpoints in `--models-root`, by default the parent of `$MODEL`, e.g.
+  `uncens--dealignai--nvfp4` and `base--radixark--nvfp4`), `max_ctx` 64K/256K/1M, `spec` off/pld/mtp+pld/dflash2+pld,
+  `vision` (default on), and the `prefix_bank` toggle and path;
 - request defaults, applied live by **Apply**: `default_effort` (used when a request sends none; `high` is the
   template default), `default_max_tokens`, `safe_max_temp`, `vision_threads`, `ignore_unsupported_penalties`, and the
   sampling defaults.
 
-**Restart Engine** also clears the ROCm host-heap growth. **Clear Prefix Bank** restarts the engine if it has the
-bank open. Settings are saved to `logs/server_ui_config.json`. At launch the precedence is built-in defaults < that
+**Restart Engine** also clears the ROCm host-heap growth. **Stop Engine** waits for the running request, then frees the
+GPU; the server stays up, chat requests get HTTP 503, and the button becomes **Start Engine**. The engine, the tokenizer
+and the vision sidecar follow the selected model; the API model id follows it too (`qwen4-35b-a3b-uncensored-nvfp4`,
+`qwen4-35b-a3b-base-nvfp4`) unless `--served-model-name` is given. The prefix bank keeps one subdirectory per model
+(`prefix_bank/live/<model dir>/`): node headers check the geometry only, which both checkpoints share, so a shared
+bank would restore KV computed with other weights; a bank written before this layout is moved into the default
+model's subdirectory at launch. **Clear Prefix Bank** clears the selected model's bank and restarts the engine if it
+has that bank open. Settings are saved to `logs/server_ui_config.json`. At launch the precedence is built-in defaults < that
 file < flags given on the command line, so `serve.sh` passes no `--max-ctx/--spec/--vision` of its own. The control
 API is described below.
 
@@ -115,7 +124,7 @@ Endpoints:
 
 - `GET /ui`, `GET /api/status` (telemetry; never waits for the engine), `POST /api/config` (`{setting: value, …,
   "restart": true|false}`; hot settings apply at once, engine settings at the next restart), `POST /api/restart`,
-  `POST /api/prefix_bank/clear`. Every `POST /api/*` call:
+  `POST /api/stop`, `POST /api/start`, `POST /api/prefix_bank/clear`. Every `POST /api/*` call:
   - must have `Content-Type: application/json`;
   - must come from the same origin;
   - comes only from loopback clients unless the server runs with `--ui-token` (`X-Quasar-Token` header; the page

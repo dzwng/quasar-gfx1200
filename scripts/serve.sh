@@ -4,7 +4,9 @@
 #   scripts/serve.sh --max-ctx 1048576 --spec dflash2+pld   # full 1M context, DFlash2 drafter
 #   scripts/serve.sh --prefix-bank prefix_bank/live    # + NVMe prefix bank for long shared prompts
 #   scripts/serve.sh --no-vision                       # no image inputs (no sidecar RAM headroom kept)
-# Control panel: http://127.0.0.1:8080/ui (live telemetry; every runtime setting; Apply & Restart Engine).
+#   scripts/serve.sh --model ~/Documents/Models/qwen4-35b-a3b/base--radixark--nvfp4   # or pick it in /ui
+# Control panel: http://127.0.0.1:8080/ui (live telemetry; every runtime setting incl. the model; Apply & Restart
+# Engine; Stop / Start Engine).
 # Settings precedence: built-in defaults < logs/server_ui_config.json (saved by /ui) < flags given here.
 # Any option of scripts/quasar_server.py (--help). Sampling defaults = the model card / generation_config.json
 # (temperature 1.0, top_p 0.95, top_k 20); max_tokens 8192 when the request has none.
